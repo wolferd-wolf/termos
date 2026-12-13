@@ -4,15 +4,15 @@
 
 <p align="center">
   <a href="https://github.com/wolferd-wolf/termos/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/wolferd-wolf/termos/ci.yml?branch=main&style=flat-square&label=CI&labelColor=151924" alt="CI" /></a>
-  <a href="https://github.com/wolferd-wolf/termos/releases"><img src="https://img.shields.io/badge/version-0.4.1-a3be8c?style=flat-square&labelColor=151924" alt="Version 0.4.1" /></a>
+  <a href="https://github.com/wolferd-wolf/termos/releases"><img src="https://img.shields.io/badge/version-0.4.6-a3be8c?style=flat-square&labelColor=151924" alt="Version 0.4.6" /></a>
   <img src="https://img.shields.io/badge/rust-2024-eceff4?style=flat-square&labelColor=151924" alt="Rust 2024" />
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-88c0d0?style=flat-square&labelColor=151924" alt="Linux and macOS" />
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-88c0d0?style=flat-square&labelColor=151924" alt="Linux, macOS, and Windows" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-81a1c1?style=flat-square&labelColor=151924" alt="Apache-2.0 License" />
 </p>
 
-**TermOS** is a fast, self-contained, mouse-driven Desktop Operating Environment built in Rust 2024 (`ratatui` + `crossterm` + `portable-pty` + `vt100`) that runs inside any modern terminal emulator or over SSH.
+**TermOS** is a fast, self-contained, mouse-driven Desktop Operating Environment built in Rust 2024 (`ratatui` + `crossterm` + `portable-pty` + `vt100`) that runs inside any modern terminal emulator or over SSH across Linux, macOS, and Windows.
 
-It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual workspaces, a `Ctrl+K` Command Palette, clickable Quick Settings tray, true-pixel Kitty Graphics & hi-res Unicode wallpapers, a built-in Dev & AI App Store, visual Git workbench, live system monitor, multi-tab split terminal, Yazi file management, and switchable code editors into a single lightweight binary.
+It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual workspaces, a `Ctrl+K` Command Palette, clickable Quick Settings tray, true-pixel Kitty Graphics & hi-res Unicode wallpapers, a built-in Dev & AI App Store, visual Git workbench, a [`flow`](https://github.com/programmersd21/flow)-inspired System Monitor with 5×5 shaded digits & RGB Braille waveforms, multi-tab split terminal, Yazi file management, and switchable code editors into a single lightweight binary.
 
 ---
 
@@ -24,6 +24,12 @@ It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual work
 | **Dev & AI Store + Settings (Motion FPS & Themes)** | **True Edge-to-Edge Fullscreen (`Alt+Z`)** |
 | ![Store and Code](assets/screenshots/store-and-code.png) | ![Fullscreen](assets/screenshots/fullscreen.png) |
 
+### System Monitor (`Alt+M`) — [`flow`](https://github.com/programmersd21/flow)-Inspired Telemetry
+
+| Hero View (`Tab` Metric Cycle) | Compact View (`m` Layout Cycle) | Live Theme Picker (`t` — 13 Palettes) |
+| :---: | :---: | :---: |
+| ![System Monitor Hero](assets/screenshots/monitor-hero.png) | ![System Monitor Compact](assets/screenshots/monitor-compact.png) | ![System Monitor Themes](assets/screenshots/monitor-themes.png) |
+
 ---
 
 ## Features
@@ -32,12 +38,13 @@ It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual work
 - **Command Palette (`Ctrl+K`)** — Searchable command modal with 34 instant actions across themes, wallpapers, Code editor switching, window tiling/snapping/fullscreen/workspace moves, built-in apps, and modals.
 - **Clickable Quick Settings Tray** — Click the top-right status bar for a compact popover with live audio volume/mute controls (`wpctl`/`pactl` on Linux, `osascript` on macOS), 1-click theme switching, 1-click wallpaper presets & motion FPS controls (`Off` / `10` / `20` / `30`), and shortcuts to the Command Palette & Settings.
 - **True-Pixel Kitty Graphics & Hi-Res Wallpaper Engine** — Auto-detects **Kitty, Ghostty, and WezTerm** to render custom `.png`/`.jpg`/`.webp` wallpapers at native pixel resolution behind TUI windows (`z=-1`), while using a 2×2 Quadrant sub-pixel renderer (`▖▗▘▙▚▛▜▝▞▟`) for `Alpine`, `Nebula`, `Minimal`, and custom images, a live digital-rain `Matrix` preset, plus razor-sharp 2×4 Braille (8 subpixels/cell) `Contour` and `Starfield` presets in any terminal.
+- **`flow`-Inspired System Monitor (`Alt+M`)** — Borderless **Hero**, **Compact**, and **Mini** layouts (`m`) featuring 5×5 vertically shaded `▀` block digits, 5-stop RGB gradient 2×4 Braille waveforms (`Tab` cycles CPU, RAM, Network, and Disk), **13 live-preview themes** (`t`: `TermOS Sync` + 12 `flow` palettes persisted in `config.toml`), live process search (`/`), sorting (`s`), signal/kill actions (`S`/`x`), battery/power (`b`), network interfaces (`i`), and cross-platform telemetry across Linux, macOS, and Windows.
 - **Files (Yazi) ↔ Code ↔ Terminal Flow** — Uses [Yazi](https://yazi-rs.github.io/) for file management. Press `Enter` on a file in Yazi to open it in your chosen Code editor, or press `t` on a folder to open a fresh Terminal tab directly in that directory.
 - **Switchable Code Editors** — Choose between **Helix (`hx`)**, **Neovim (`nvim`)**, and **Micro (`micro`)** on first launch, and switch live at any time via `Alt+Shift+C`, `Ctrl+K`, the **`⇄ Switch`** titlebar button, Settings (`Alt+,`), or the Store.
 - **Built-in Dev & AI Store (`Alt+S`)** — Install, update (`r`), pin, and uninstall (`u`/`x`) 42 curated TUI apps, AI agents, languages, DevOps tools, and one-click Dev Packs (`Web Stack Pack`, `Systems Pack`, `Python AI Pack`, `AI Agents Pack`) with portable installers and an **Installed** filter tab.
 - **Built-in Messages (`Alt+D`)** — Integrated [TuiMessenger](https://github.com/whyyor/tuimessenger) support for WhatsApp, Telegram, Slack, Signal, Instagram, and Messenger in one local terminal app.
 - **Windows/macOS-Style App Grid (`⊞ Apps` / `Ctrl+P`)** — Clean 3-column card grid of all built-in and installed Store apps with live search and clickable **`★ Dock`** / **`☆ Pin`** toggles so you control exactly which apps appear on the bottom dock.
-- **Native Built-in Apps** — Multi-tab & split **Terminal** (`Alt+T`) with 2,000-line scrollback (`Shift+PgUp`/`PgDn` or mouse wheel), scrollback search (`Ctrl+Shift+F`), and drag-to-copy / `Ctrl+Shift+C` selection, visual **Git Workbench** (`Alt+I`), **System Monitor** with CPU/RAM/ports/process management (`Alt+M`), persistent Markdown **Notes** (`Alt+N`), and **Herdr AI** workspace (`Alt+A`).
+- **Native Built-in Apps** — Multi-tab & split **Terminal** (`Alt+T`) with 2,000-line scrollback (`Shift+PgUp`/`PgDn` or mouse wheel), scrollback search (`Ctrl+Shift+F`), and drag-to-copy / `Ctrl+Shift+C` selection, visual **Git Workbench** (`Alt+I`), **System Monitor** (`Alt+M`), persistent Markdown **Notes** (`Alt+N`), and **Herdr AI** workspace (`Alt+A`).
 - **Laptop-Ready Top Bar** — Live CPU, RAM, Wi-Fi/LAN status, Battery % + charging indicator (with low-battery alerts), wallpaper switcher, Quick Settings popover, clock, and a clickable **`⌽`** power button on the far right (in addition to `Ctrl+Q`).
 - **Auto-Update Notifications & Seamless Restart** — Checks GitHub Releases in the background on startup; clicking the update toast installs the new binary and automatically restarts TermOS into the updated version with your session preserved (or run `termos update` from any shell).
 - **Low-CPU / Low-RAM Engine** — Event-driven redraw loop (~5.5 MB RSS, <1% idle CPU), lazy System Monitor polling, and battery-smart wallpaper rendering (`wallpaper_fps = 20` by default, configurable `0`–`30` in `config.toml` / Quick Settings / Settings) that stays live behind floating windows (auto-pausing only when fullscreen or on critical battery ≤15%), plus bounded Linux glibc arenas and zero-scrollback fullscreen TUI PTYs.
@@ -45,11 +52,11 @@ It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual work
 
 ### Platform support
 
-| Area | Linux (`x86_64` & `aarch64`) | macOS (`arm64` & `x86_64`) |
-| :--- | :---: | :---: |
-| Window manager, terminal, Git, Notes, Store, wallpapers | Yes | Yes |
-| System Monitor and top-bar telemetry (CPU, RAM, ports, battery, network, uptime) | Yes | Yes |
-| Audio tray controls | Yes (`wpctl` / `pactl`) | Yes (`osascript`) |
+| Area | Linux (`x86_64` & `aarch64`) | macOS (`arm64` & `x86_64`) | Windows (`x86_64`) |
+| :--- | :---: | :---: | :---: |
+| Window manager, terminal, Git, Notes, Store, wallpapers | Yes | Yes | Yes |
+| System Monitor & top-bar telemetry (CPU, RAM, disk, network, processes, battery) | Yes | Yes | Yes |
+| Audio tray controls | Yes (`wpctl` / `pactl`) | Yes (`osascript`) | — |
 
 ---
 
@@ -72,7 +79,7 @@ termos update
 
 The installer verifies the SHA-256 published with each release and refuses to install on a mismatch (override with `TERMOS_SKIP_VERIFY=1` or `termos update --skip-verify` at your own risk; set `TERMOS_NO_MODIFY_PATH=1` to skip shell profile updates).
 
-### Option 2: Build from Source (Linux & macOS)
+### Option 2: Build from Source (Linux, macOS & Windows)
 
 Requires [Rust](https://rustup.rs/) (1.85+ / Rust 2024 edition):
 
@@ -91,10 +98,10 @@ termos
 
 ### Option 3: Prebuilt Release Archive
 
-Download the latest release archive from the **[Releases](https://github.com/wolferd-wolf/termos/releases)** page:
+Download the latest release archive (including `windows-x86_64.zip`, `linux-*`, and `macos-*`) from the **[Releases](https://github.com/wolferd-wolf/termos/releases)** page:
 
 ```bash
-tar -xzf termos-v0.3.5-linux-x86_64.tar.gz
+tar -xzf termos-v0.4.6-linux-x86_64.tar.gz
 ./termos
 ```
 
@@ -124,7 +131,7 @@ Press **`Alt+H`** inside TermOS at any time to open the interactive cheat sheet,
 | `Alt+V` | Open **Clipboard History** |
 | `Ctrl+Q` / `⌽` | Quit TermOS cleanly (or click **`⌽`** top-right) |
 
-### Inside Store (`Alt+S`) & Yazi (`Alt+F`)
+### Inside Store (`Alt+S`), Yazi (`Alt+F`) & System Monitor (`Alt+M`)
 
 | Context | Key | Action |
 | :--- | :--- | :--- |
@@ -136,12 +143,18 @@ Press **`Alt+H`** inside TermOS at any time to open the interactive cheat sheet,
 | **Store** | `p` | Pin / unpin TUI app to dock |
 | **Yazi** | `Enter` | Open file in your selected Code editor |
 | **Yazi** | `t` | Open selected folder in a new Terminal tab |
+| **Monitor** | `Tab` | Cycle Hero metric (`CPU` / `RAM` / `Network` / `Disk`) |
+| **Monitor** | `m` | Cycle layout (`Hero` / `Compact` / `Mini`) |
+| **Monitor** | `t` | Open live **Theme Picker** (13 palettes) |
+| **Monitor** | `s` / `/` | Cycle process sort (`CPU` / `MEM` / `PID`) / filter processes |
+| **Monitor** | `S` / `x` | Open signal picker / kill selected process |
+| **Monitor** | `G` / `b` / `i` / `r` | Toggle process tree / battery / interfaces / force refresh |
 
 ---
 
 ## Configuration & Custom Wallpapers
 
-TermOS saves your theme, wallpaper, chosen Code editor, and pinned dock apps automatically to:
+TermOS saves your theme, wallpaper, System Monitor theme/layout, chosen Code editor, and pinned dock apps automatically to:
 
 ```text
 ~/.config/termos/config.toml
@@ -172,19 +185,20 @@ src/
 ├── pty_term.rs        # Embedded PTY + vt100 emulator
 ├── store.rs           # 42-entry Dev & AI Store catalog + installers
 ├── git.rs             # Native Git graph, diffs, staging & branches
-├── sysinfo.rs         # CPU, RAM, disk, ports, battery, audio & network telemetry
+├── sysinfo.rs         # Cross-platform telemetry (Linux, macOS, Windows)
 ├── theme.rs           # 4 built-in themes + window chrome
 └── ui/
-    ├── mod.rs         # Top bar, dock, window compositor
-    ├── wallpaper.rs   # Kitty Graphics Protocol, 2×2 Quadrant & 2×4 Braille wallpaper engine
-    ├── windows.rs     # App views & Store UI
+    ├── mod.rs           # Top bar, dock, window compositor
+    ├── wallpaper.rs     # Kitty Graphics Protocol, 2×2 Quadrant & 2×4 Braille wallpaper engine
+    ├── windows.rs       # App views & Store UI
     ├── settings_view.rs # Settings, wallpaper picker, Code editor picker
-    ├── launcher.rs    # App Grid, Command Palette, Quick Settings, Cheat Sheet & modals
+    ├── launcher.rs      # App Grid, Command Palette, Quick Settings, Cheat Sheet & modals
     ├── terminal_view.rs # Multi-tab & split Terminal UI
-    ├── git_view.rs    # Visual Git workbench UI
-    ├── monitor_view.rs # System Monitor UI
-    ├── notes_view.rs  # Markdown Notes UI
-    └── toasts.rs      # Notifications & Clipboard modal
+    ├── git_view.rs      # Visual Git workbench UI
+    ├── monitor_flow.rs  # flow-inspired Hero/Compact/Mini System Monitor & 13 themes
+    ├── monitor_view.rs  # System Monitor state, input & process/port views
+    ├── notes_view.rs    # Markdown Notes UI
+    └── toasts.rs        # Notifications & Clipboard modal
 ```
 
 ---
