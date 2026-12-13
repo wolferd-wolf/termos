@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 use std::fs;
 use std::process::Command;
 use std::time::Instant;
@@ -82,21 +82,21 @@ pub struct SysTelemetry {
     pub net_kind: NetKind,
     pub processes: Vec<ProcEntry>,
     pub ports: Vec<PortEntry>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     prev_cpu: Vec<(u64, u64)>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     prev_total_cpu_ticks: u64,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     last_total_cpu_delta: u64,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     prev_proc_ticks: HashMap<u32, (u64, u64)>,
     prev_net_counters: HashMap<String, (u64, u64)>,
     last_net_sample: Option<Instant>,
     net_hysteresis: Option<(String, u8)>,
     manual_net_iface: Option<String>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     prev_disk_sectors: Option<(u64, u64)>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     last_disk_sample: Option<Instant>,
     refresh_counter: u64,
 }
@@ -248,7 +248,11 @@ impl SysTelemetry {
             }
             Some(fnv1a_64(trimmed.as_bytes()))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Some(pid as u64)
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             parse_proc_stat_starttime(&stat)
@@ -292,24 +296,44 @@ impl SysTelemetry {
                 return Err(format!("Refusing to signal recycled PID {pid}"));
             }
         }
-        let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
-            "/bin/kill"
-        } else {
-            "/usr/bin/kill"
-        };
-        let out = Command::new(kill_bin)
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(format!("Sent SIGTERM to PID {pid}"))
-        } else {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = expected_starttime;
+            let out = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                return Ok(format!("Sent close signal to PID {pid}"));
+            }
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if err.is_empty() {
+            return Err(if err.is_empty() {
                 format!("Failed to stop PID {pid}")
             } else {
                 err
-            })
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+                "/bin/kill"
+            } else {
+                "/usr/bin/kill"
+            };
+            let out = Command::new(kill_bin)
+                .args(["-TERM", &pid.to_string()])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(format!("Sent SIGTERM to PID {pid}"))
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(if err.is_empty() {
+                    format!("Failed to stop PID {pid}")
+                } else {
+                    err
+                })
+            }
         }
     }
 
@@ -333,7 +357,37 @@ impl SysTelemetry {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    fn sample_cpu(&mut self) {
+        let ncpu = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let Some((idle, total)) = win_ffis::system_times() else {
+            return;
+        };
+        if let Some(&(prev_idle, prev_total)) = self.prev_cpu.first() {
+            let d_total = total.saturating_sub(prev_total);
+            if d_total == 0 {
+                return;
+            }
+            let d_idle = idle.saturating_sub(prev_idle);
+            let pct = d_total
+                .saturating_sub(d_idle)
+                .saturating_mul(100)
+                .checked_div(d_total)
+                .unwrap_or(0)
+                .min(100) as u16;
+            self.cpu_total_pct = pct;
+            self.cpu_peak_pct = self.cpu_peak_pct.max(pct);
+            self.cpu_cores_pct = vec![pct; ncpu.max(1)];
+            push_capped(&mut self.cpu_history, pct as u64, HISTORY_CAP);
+        } else {
+            self.cpu_cores_pct = vec![self.cpu_total_pct; ncpu.max(1)];
+        }
+        self.prev_cpu = vec![(idle, total)];
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     fn sample_cpu(&mut self) {
         let Ok(raw) = fs::read_to_string("/proc/stat") else {
             return;
@@ -356,6 +410,10 @@ impl SysTelemetry {
         }
 
         if self.prev_cpu.len() == current.len() && !current.is_empty() {
+            let d_total_0 = current[0].1.saturating_sub(self.prev_cpu[0].1);
+            if d_total_0 == 0 {
+                return;
+            }
             let mut pcts = Vec::with_capacity(current.len());
             for (prev, curr) in self.prev_cpu.iter().zip(current.iter()) {
                 let d_idle = curr.0.saturating_sub(prev.0);
@@ -371,10 +429,7 @@ impl SysTelemetry {
             self.cpu_total_pct = pcts[0];
             self.cpu_peak_pct = self.cpu_peak_pct.max(self.cpu_total_pct);
             self.cpu_cores_pct = pcts[1..].to_vec();
-            self.cpu_history.push_back(self.cpu_total_pct as u64);
-            while self.cpu_history.len() > HISTORY_CAP {
-                self.cpu_history.pop_front();
-            }
+            push_capped(&mut self.cpu_history, self.cpu_total_pct as u64, HISTORY_CAP);
         } else if current.len() > 1 {
             self.cpu_cores_pct = vec![self.cpu_total_pct; current.len() - 1];
         }
@@ -416,7 +471,20 @@ impl SysTelemetry {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    fn sample_mem(&mut self) {
+        if let Some((total_mb, used_mb, swap_total_mb, swap_used_mb)) = win_ffis::memory_status() {
+            self.mem_total_mb = total_mb;
+            self.mem_used_mb = used_mb.min(total_mb);
+            self.swap_total_mb = swap_total_mb;
+            self.swap_used_mb = swap_used_mb.min(swap_total_mb);
+        }
+        let pct_u16 = self.mem_pct();
+        self.mem_peak_pct = self.mem_peak_pct.max(pct_u16);
+        push_capped(&mut self.mem_history, pct_u16 as u64, HISTORY_CAP);
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     fn sample_mem(&mut self) {
         let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
             return;
@@ -478,7 +546,9 @@ impl SysTelemetry {
 
         #[cfg(target_os = "macos")]
         let counters = read_macos_net_counters();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let counters = read_windows_net_counters();
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         let counters = fs::read_to_string("/proc/net/dev")
             .map(|raw| parse_proc_net_dev(&raw))
             .unwrap_or_default();
@@ -583,7 +653,17 @@ impl SysTelemetry {
             push_capped(&mut self.disk_io.read_history, 0, HISTORY_CAP);
             push_capped(&mut self.disk_io.write_history, 0, HISTORY_CAP);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let (read_bps, write_bps) = read_windows_disk_io_bps();
+            self.disk_io.read_bytes_per_sec = read_bps;
+            self.disk_io.write_bytes_per_sec = write_bps;
+            self.disk_io.read_peak_bps = self.disk_io.read_peak_bps.max(read_bps);
+            self.disk_io.write_peak_bps = self.disk_io.write_peak_bps.max(write_bps);
+            push_capped(&mut self.disk_io.read_history, read_bps, HISTORY_CAP);
+            push_capped(&mut self.disk_io.write_history, write_bps, HISTORY_CAP);
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let now = Instant::now();
             let dt = self
@@ -626,7 +706,11 @@ impl SysTelemetry {
                 self.processes = parse_macos_ps_procs(&String::from_utf8_lossy(&out.stdout), limit);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.processes = read_windows_processes(limit);
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let Ok(entries) = fs::read_dir("/proc") else {
                 return;
@@ -783,6 +867,12 @@ fn parse_df_pk_line(line: &str) -> Option<(f64, f64)> {
 }
 
 fn read_root_disk_gb() -> (f64, f64) {
+    #[cfg(target_os = "windows")]
+    {
+        return win_ffis::root_disk_gb().unwrap_or((0.0, 0.0));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     let Some(df_bin) = resolve_sys_bin(&["/bin/df", "/usr/bin/df"]) else {
         return (0.0, 0.0);
     };
@@ -797,6 +887,7 @@ fn read_root_disk_gb() -> (f64, f64) {
         .nth(1)
         .and_then(parse_df_pk_line)
         .unwrap_or((0.0, 0.0))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -814,7 +905,12 @@ fn read_listening_ports() -> Vec<PortEntry> {
     parse_macos_lsof_ports(&text)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn read_listening_ports() -> Vec<PortEntry> {
+    read_windows_listening_ports()
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn read_listening_ports() -> Vec<PortEntry> {
     let Some(ss_bin) = resolve_sys_bin(&["/usr/bin/ss", "/bin/ss", "/usr/sbin/ss", "/sbin/ss"])
     else {
@@ -858,7 +954,7 @@ fn read_listening_ports() -> Vec<PortEntry> {
     entries
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 fn parse_ss_process(raw: &str) -> (String, Option<u32>) {
     // users:(("node",pid=1234,fd=21))
     let mut name = "system".to_string();
@@ -907,7 +1003,15 @@ fn read_hostname() -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "termos-mac".to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| crate::notifications::sanitize_ipc_text(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "termos-win".to_string())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         fs::read_to_string("/etc/hostname")
             .ok()
@@ -932,7 +1036,11 @@ fn read_kernel() -> String {
             .filter(|s| s.len() > 7)
             .unwrap_or_else(|| "macOS".to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        format!("Windows {}", std::env::consts::ARCH)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
@@ -968,7 +1076,11 @@ fn read_uptime() -> u64 {
             .unwrap_or(0);
         now_sec.saturating_sub(boot_sec)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        win_ffis::uptime_secs()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         fs::read_to_string("/proc/uptime")
             .ok()
@@ -989,7 +1101,11 @@ fn read_loadavg() -> (f64, f64, f64) {
             .and_then(|o| parse_macos_loadavg(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or((0.0, 0.0, 0.0))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        (0.0, 0.0, 0.0)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let Ok(raw) = fs::read_to_string("/proc/loadavg") else {
             return (0.0, 0.0, 0.0);
@@ -1007,7 +1123,7 @@ fn read_loadavg() -> (f64, f64, f64) {
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 fn parse_proc_stat_ticks(stat: &str) -> Option<(u64, u64)> {
     let after_comm = stat.rsplit_once(')')?.1;
     let parts: Vec<&str> = after_comm.split_whitespace().collect();
@@ -1017,7 +1133,7 @@ fn parse_proc_stat_ticks(stat: &str) -> Option<(u64, u64)> {
     Some((starttime, utime.saturating_add(stime)))
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 fn is_ignored_net_iface(name: &str) -> bool {
     name == "lo"
         || name.starts_with("docker")
@@ -1026,7 +1142,7 @@ fn is_ignored_net_iface(name: &str) -> bool {
         || name.starts_with("virbr")
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 fn parse_proc_net_dev(raw: &str) -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
     for line in raw.lines().skip(2) {
@@ -1050,719 +1166,4 @@ fn parse_proc_net_dev(raw: &str) -> Vec<(String, u64, u64)> {
         out.push((iface, rx_bytes, tx_bytes));
     }
     out
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn is_whole_block_device(dev: &str) -> bool {
-    if dev.is_empty()
-        || dev.starts_with("loop")
-        || dev.starts_with("ram")
-        || dev.starts_with("dm-")
-        || dev.starts_with("sr")
-        || dev.starts_with("zram")
-    {
-        return false;
-    }
-    if let Some(rest) = dev.strip_prefix("nvme") {
-        // nvme0n1 is whole; nvme0n1p1 is a partition
-        return rest.contains('n') && !rest.split('n').nth(1).is_some_and(|s| s.contains('p'));
-    }
-    if let Some(rest) = dev.strip_prefix("mmcblk") {
-        // mmcblk0 is whole; mmcblk0p1 is a partition
-        return !rest.contains('p');
-    }
-    if dev.starts_with("sd")
-        || dev.starts_with("vd")
-        || dev.starts_with("hd")
-        || dev.starts_with("xvd")
-    {
-        return !dev.chars().last().is_some_and(|c| c.is_ascii_digit());
-    }
-    false
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn parse_proc_diskstats(raw: &str) -> (u64, u64) {
-    let mut read_sectors = 0u64;
-    let mut write_sectors = 0u64;
-    for line in raw.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        if !is_whole_block_device(cols[2]) {
-            continue;
-        }
-        let r = cols[5].parse::<u64>().unwrap_or(0);
-        let w = cols[9].parse::<u64>().unwrap_or(0);
-        read_sectors = read_sectors.saturating_add(r);
-        write_sectors = write_sectors.saturating_add(w);
-    }
-    (read_sectors, write_sectors)
-}
-
-#[cfg(target_os = "macos")]
-fn read_macos_net_counters() -> Vec<(String, u64, u64)> {
-    let default_iface = Command::new("/sbin/route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_macos_default_iface(&String::from_utf8_lossy(&o.stdout)));
-    let Ok(out) = Command::new("/usr/sbin/netstat").args(["-ibn"]).output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_macos_netstat_ibn(&String::from_utf8_lossy(&out.stdout), default_iface.as_deref())
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_netstat_ibn(raw: &str, default_iface: Option<&str>) -> Vec<(String, u64, u64)> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for line in raw.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        let iface = cols[0].trim_end_matches('*');
-        if iface.is_empty()
-            || iface.starts_with("lo")
-            || iface.starts_with("gif")
-            || iface.starts_with("stf")
-            || iface.starts_with("utun")
-            || iface.starts_with("awdl")
-            || iface.starts_with("llw")
-        {
-            continue;
-        }
-        if !cols.iter().any(|c| c.starts_with("<Link#")) {
-            continue;
-        }
-        if !seen.insert(iface.to_string()) {
-            continue;
-        }
-        // Standard netstat -ibn Link row: Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes [Coll]
-        let (ib_idx, ob_idx) = if cols.len() >= 11 { (6, 9) } else { (5, 8) };
-        let Ok(ibytes) = cols[ib_idx].parse::<u64>() else {
-            continue;
-        };
-        let Ok(obytes) = cols[ob_idx].parse::<u64>() else {
-            continue;
-        };
-        out.push((iface.to_string(), ibytes, obytes));
-    }
-    if let Some(def) = default_iface
-        && let Some(pos) = out.iter().position(|(n, _, _)| n == def)
-        && pos > 0
-    {
-        let item = out.remove(pos);
-        out.insert(0, item);
-    }
-    out
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Field 3 (state) is index 0 after ')'; field 22 (starttime) is index 19.
-    after_comm.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn parse_proc_status_uids(status: &str) -> Option<(u32, u32)> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            let mut parts = rest.split_whitespace();
-            let ruid = parts.next()?.parse().ok()?;
-            let euid = parts.next()?.parse().ok()?;
-            return Some((ruid, euid));
-        }
-    }
-    None
-}
-
-fn read_battery_status() -> (Option<u8>, bool) {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("/usr/bin/pmset")
-            .args(["-g", "batt"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_macos_pmset_batt(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or((None, false))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
-            return (None, false);
-        };
-        for entry in rd.flatten().take(16) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("BAT") {
-                continue;
-            }
-            let dir = entry.path();
-            if let Ok(cap_s) = fs::read_to_string(dir.join("capacity")) {
-                if let Ok(pct) = cap_s.trim().parse::<u8>() {
-                    let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
-                    let charging = matches!(status.trim(), "Charging" | "Full" | "Not charging");
-                    return (Some(pct.min(100)), charging);
-                }
-            }
-        }
-        (None, false)
-    }
-}
-
-fn read_network_kind() -> NetKind {
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(out) = Command::new("/sbin/route")
-            .args(["-n", "get", "default"])
-            .output()
-        else {
-            return NetKind::Offline;
-        };
-        if !out.status.success() {
-            return NetKind::Offline;
-        }
-        let Some(iface) = parse_macos_default_iface(&String::from_utf8_lossy(&out.stdout)) else {
-            return NetKind::Offline;
-        };
-        if let Ok(wifi_out) = Command::new("/usr/sbin/networksetup")
-            .args(["-getairportnetwork", &iface])
-            .output()
-            && wifi_out.status.success()
-        {
-            let s = String::from_utf8_lossy(&wifi_out.stdout);
-            if s.contains("Current Wi-Fi Network") {
-                return NetKind::Wifi;
-            }
-        }
-        NetKind::Ethernet
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let Ok(rd) = fs::read_dir("/sys/class/net") else {
-            return NetKind::Offline;
-        };
-        let mut has_eth = false;
-        for entry in rd.flatten().take(32) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "lo"
-                || name.starts_with("docker")
-                || name.starts_with("veth")
-                || name.starts_with("br-")
-            {
-                continue;
-            }
-            let dir = entry.path();
-            let state = fs::read_to_string(dir.join("operstate")).unwrap_or_default();
-            if state.trim() != "up" {
-                continue;
-            }
-            if dir.join("wireless").is_dir() || name.starts_with("wl") {
-                return NetKind::Wifi;
-            }
-            has_eth = true;
-        }
-        if has_eth {
-            NetKind::Ethernet
-        } else {
-            NetKind::Offline
-        }
-    }
-}
-
-pub fn read_audio_volume() -> Option<(u8, bool)> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                "set v to get volume settings\n(output volume of v as string) & \",\" & (output muted of v as string)",
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        parse_macos_audio_volume(&String::from_utf8_lossy(&out.stdout))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Try PipeWire wpctl first
-        if let Ok(out) = Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let muted = s.contains("MUTED");
-            for tok in s.split_whitespace() {
-                if let Ok(v) = tok.parse::<f32>() {
-                    return Some(((v * 100.0).round().clamp(0.0, 150.0) as u8, muted));
-                }
-            }
-        }
-        // Try PulseAudio pactl
-        if let Ok(out) = Command::new("pactl")
-            .args(["get-sink-volume", "@DEFAULT_SINK@"])
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            for tok in s.split_whitespace() {
-                if let Some(num) = tok.strip_suffix('%')
-                    && let Ok(pct) = num.parse::<u8>()
-                {
-                    let muted = Command::new("pactl")
-                        .args(["get-sink-mute", "@DEFAULT_SINK@"])
-                        .output()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).contains("yes"))
-                        .unwrap_or(false);
-                    return Some((pct.min(150), muted));
-                }
-            }
-        }
-        None
-    }
-}
-
-pub fn adjust_audio_volume(delta_pct: i8) {
-    #[cfg(target_os = "macos")]
-    {
-        let script = if delta_pct == 0 {
-            "set volume output muted (not (output muted of (get volume settings)))".to_string()
-        } else {
-            format!(
-                "set cur to output volume of (get volume settings)\n\
-                 set nxt to cur + ({delta_pct})\n\
-                 if nxt < 0 then set nxt to 0\n\
-                 if nxt > 100 then set nxt to 100\n\
-                 set volume output volume nxt"
-            )
-        };
-        let _ = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .status();
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if delta_pct == 0 {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .status()
-                .or_else(|_| {
-                    Command::new("pactl")
-                        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-                        .status()
-                });
-            return;
-        }
-        let wp_arg = if delta_pct > 0 {
-            format!("{}%+", delta_pct)
-        } else {
-            format!("{}%-", delta_pct.unsigned_abs())
-        };
-        let pa_arg = if delta_pct > 0 {
-            format!("+{}%", delta_pct)
-        } else {
-            format!("-{}%", delta_pct.unsigned_abs())
-        };
-        let _ = Command::new("wpctl")
-            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &wp_arg])
-            .status()
-            .or_else(|_| {
-                Command::new("pactl")
-                    .args(["set-sink-volume", "@DEFAULT_SINK@", &pa_arg])
-                    .status()
-            });
-    }
-}
-
-// --- macOS telemetry parsers (compiled & unit-tested on all platforms) ---
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_boottime(raw: &str) -> Option<u64> {
-    let idx = raw.find("sec = ")?;
-    let rest = &raw[idx + 6..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_loadavg(raw: &str) -> Option<(f64, f64, f64)> {
-    let cleaned = raw.trim().trim_matches(|c| c == '{' || c == '}');
-    let nums: Vec<f64> = cleaned
-        .split_whitespace()
-        .take(3)
-        .filter_map(|s| s.parse::<f64>().ok())
-        .collect();
-    if nums.len() == 3 {
-        Some((nums[0], nums[1], nums[2]))
-    } else {
-        None
-    }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_ps_cpu(raw: &str, ncpu: usize) -> u16 {
-    let total: f64 = raw
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.trim().parse::<f64>().ok())
-        .sum();
-    let cores = ncpu.max(1) as f64;
-    (total / cores).round().clamp(0.0, 100.0) as u16
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_vm_stat(raw: &str) -> Option<(u64, u64)> {
-    let mut page_size: u64 = 4096;
-    let mut active = 0u64;
-    let mut wired = 0u64;
-    let mut compressed = 0u64;
-    let mut inactive = 0u64;
-    let mut speculative = 0u64;
-
-    for line in raw.lines() {
-        if let Some(idx) = line.find("page size of ") {
-            let digits: String = line[idx + 13..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(ps) = digits.parse::<u64>()
-                && ps > 0
-            {
-                page_size = ps;
-            }
-            continue;
-        }
-        let Some((key, val)) = line.split_once(':') else {
-            continue;
-        };
-        let pages = val
-            .trim()
-            .trim_end_matches('.')
-            .parse::<u64>()
-            .unwrap_or(0);
-        match key.trim() {
-            "Pages active" => active = pages,
-            "Pages wired down" => wired = pages,
-            "Pages occupied by compressor" => compressed = pages,
-            "Pages inactive" => inactive = pages,
-            "Pages speculative" => speculative = pages,
-            _ => {}
-        }
-    }
-    let used_bytes = active
-        .saturating_add(wired)
-        .saturating_add(compressed)
-        .saturating_mul(page_size);
-    let cached_bytes = inactive
-        .saturating_add(speculative)
-        .saturating_mul(page_size);
-    Some((used_bytes / (1024 * 1024), cached_bytes / (1024 * 1024)))
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_swapusage(raw: &str) -> Option<(u64, u64)> {
-    let parse_mb = |label: &str| -> Option<u64> {
-        let idx = raw.find(label)?;
-        let tok = raw[idx + label.len()..].split_whitespace().next()?;
-        if let Some(num) = tok.strip_suffix('M') {
-            num.parse::<f64>().ok().map(|v| v.round() as u64)
-        } else if let Some(num) = tok.strip_suffix('G') {
-            num.parse::<f64>().ok().map(|v| (v * 1024.0).round() as u64)
-        } else if let Some(num) = tok.strip_suffix('K') {
-            num.parse::<f64>().ok().map(|v| (v / 1024.0).round() as u64)
-        } else {
-            None
-        }
-    };
-    let total = parse_mb("total = ")?;
-    let used = parse_mb("used = ")?;
-    Some((used, total))
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_ps_procs(raw: &str, limit: usize) -> Vec<ProcEntry> {
-    let mut list = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(Ok(pid)) = parts.next().map(str::parse::<u32>) else {
-            continue;
-        };
-        let Some(state_s) = parts.next() else {
-            continue;
-        };
-        let Some(Ok(cpu_pct)) = parts.next().map(str::parse::<f32>) else {
-            continue;
-        };
-        let Some(Ok(rss_kb)) = parts.next().map(str::parse::<u64>) else {
-            continue;
-        };
-        let comm_rest: String = parts.collect::<Vec<_>>().join(" ");
-        let short_name = comm_rest.rsplit('/').next().unwrap_or(&comm_rest);
-        let name = crate::notifications::sanitize_ipc_text(short_name);
-        if name.is_empty() {
-            continue;
-        }
-        list.push(ProcEntry {
-            pid,
-            name,
-            state: state_s.chars().next().unwrap_or('S'),
-            mem_mb: rss_kb as f64 / 1024.0,
-            threads: 1,
-            cpu_pct: if cpu_pct.is_finite() { cpu_pct.max(0.0) } else { 0.0 },
-        });
-    }
-    list.sort_by(|a, b| {
-        b.mem_mb
-            .partial_cmp(&a.mem_mb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    list.truncate(limit);
-    list
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_lsof_ports(raw: &str) -> Vec<PortEntry> {
-    let mut entries = Vec::new();
-    for line in raw.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 9 {
-            continue;
-        }
-        let process = crate::notifications::sanitize_ipc_text(cols[0]);
-        let pid = cols[1].parse::<u32>().ok();
-        let proto = crate::notifications::sanitize_ipc_text(&cols[7].to_ascii_uppercase());
-        let name_col = cols[8];
-        let Some((addr, port_str)) = name_col.rsplit_once(':') else {
-            continue;
-        };
-        let Ok(port) = port_str.parse::<u16>() else {
-            continue;
-        };
-        entries.push(PortEntry {
-            proto,
-            port,
-            bind_addr: crate::notifications::sanitize_ipc_text(addr),
-            process,
-            pid,
-        });
-    }
-    entries.sort_by(|a, b| {
-        (a.port, &a.proto, &a.bind_addr, a.pid).cmp(&(b.port, &b.proto, &b.bind_addr, b.pid))
-    });
-    entries.dedup_by(|a, b| {
-        a.port == b.port && a.proto == b.proto && a.bind_addr == b.bind_addr && a.pid == b.pid
-    });
-    entries
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_pmset_batt(raw: &str) -> (Option<u8>, bool) {
-    for line in raw.lines() {
-        if !line.contains("InternalBattery") {
-            continue;
-        }
-        let pct = line.split_whitespace().find_map(|tok| {
-            tok.trim_end_matches(';')
-                .strip_suffix('%')
-                .and_then(|n| n.parse::<u8>().ok())
-        });
-        if let Some(p) = pct {
-            let lower = line.to_ascii_lowercase();
-            let charging = (lower.contains("charging") && !lower.contains("discharging"))
-                || lower.contains("charged");
-            return (Some(p.min(100)), charging);
-        }
-    }
-    (None, false)
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_default_iface(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        if let Some(rest) = line.trim().strip_prefix("interface:") {
-            let iface = rest.trim();
-            if !iface.is_empty() {
-                return Some(iface.to_string());
-            }
-        }
-    }
-    None
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_audio_volume(raw: &str) -> Option<(u8, bool)> {
-    let (vol_s, muted_s) = raw.trim().split_once(',')?;
-    let vol = vol_s.trim().parse::<u8>().ok()?.min(100);
-    let muted = muted_s.trim().eq_ignore_ascii_case("true");
-    Some((vol, muted))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_ss_process_ignores_spoofed_pid_inside_name() {
-        let (name, pid) = parse_ss_process(r#"users:(("x,pid=1234",pid=9876,fd=3))"#);
-        assert_eq!(name, "x,pid=1234");
-        assert_eq!(pid, Some(9876));
-    }
-
-    #[test]
-    fn parse_ss_process_sanitizes_control_chars() {
-        let (name, pid) = parse_ss_process("users:((\"app\x1b[31m\",pid=4242,fd=5))");
-        assert_eq!(name, "app");
-        assert_eq!(pid, Some(4242));
-    }
-
-    #[test]
-    fn parse_ss_process_blocks_embedded_quote_spoofing() {
-        let (name, pid) = parse_ss_process(r#"users:(("a",pid=4242,",pid=9999,fd=3))"#);
-        assert_eq!(pid, Some(9999));
-        assert!(name.contains("4242"));
-    }
-
-    #[test]
-    fn parses_proc_stat_starttime_and_status_uids() {
-        let stat = "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 12345 100";
-        assert_eq!(parse_proc_stat_starttime(stat), Some(987654));
-        let status = "Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n";
-        assert_eq!(parse_proc_status_uids(status), Some((1000, 1000)));
-        let (used, total) =
-            parse_df_pk_line("my disk /dev/sda1 2097152 1048576 1048576 50% /").unwrap();
-        assert!((used - 1.0).abs() < 0.001 && (total - 2.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn parses_macos_telemetry_and_audio_outputs() {
-        assert_eq!(
-            parse_macos_boottime("{ sec = 1733600000, usec = 123456 } Sun Dec  8 00:00:00 2024"),
-            Some(1733600000)
-        );
-        assert_eq!(parse_macos_loadavg("{ 1.50 2.25 3.00 }"), Some((1.5, 2.25, 3.0)));
-        assert_eq!(parse_macos_ps_cpu("%CPU\n 50.0\n 30.0\n", 4), 20);
-
-        let vm = "\
-Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               10000.
-Pages active:                             65536.
-Pages inactive:                           32768.
-Pages speculative:                        16384.
-Pages wired down:                         65536.
-Pages occupied by compressor:             65536.
-";
-        // active+wired+compressed = 196608 pages * 16384 B = 3072 MB
-        // inactive+speculative = 49152 pages * 16384 B = 768 MB
-        assert_eq!(parse_macos_vm_stat(vm), Some((3072, 768)));
-        assert_eq!(
-            parse_macos_swapusage("total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)"),
-            Some((512, 2048))
-        );
-
-        let ps_out = "  42 S   3.5  20480 /usr/local/bin/node\n  99 R  12.4 102400 /Applications/Term.app/Contents/MacOS/termos\n";
-        let procs = parse_macos_ps_procs(ps_out, 10);
-        assert_eq!(procs.len(), 2);
-        assert_eq!(procs[0].pid, 99);
-        assert_eq!(procs[0].name, "termos");
-        assert!((procs[0].mem_mb - 100.0).abs() < 0.01);
-        assert!((procs[0].cpu_pct - 12.4).abs() < 0.05);
-
-        let lsof_out = "\
-COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
-node     1234 dev   21u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:3000 (LISTEN)
-postgres  555 dev    7u  IPv6 0x1234567890abcde0      0t0  TCP [::1]:5432 (LISTEN)
-";
-        let ports = parse_macos_lsof_ports(lsof_out);
-        assert_eq!(ports.len(), 2);
-        assert_eq!(ports[0].port, 3000);
-        assert_eq!(ports[0].process, "node");
-        assert_eq!(ports[0].pid, Some(1234));
-        assert_eq!(ports[1].port, 5432);
-
-        let batt_chg = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t87%; charging; 0:42 remaining\n";
-        assert_eq!(parse_macos_pmset_batt(batt_chg), (Some(87), true));
-        let batt_dis = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t42%; discharging; 3:10 remaining\n";
-        assert_eq!(parse_macos_pmset_batt(batt_dis), (Some(42), false));
-
-        assert_eq!(
-            parse_macos_default_iface("   route to: default\n  interface: en0\n"),
-            Some("en0".to_string())
-        );
-        assert_eq!(parse_macos_audio_volume("65,false\n"), Some((65, false)));
-        assert_eq!(parse_macos_audio_volume("0, true"), Some((0, true)));
-    }
-
-    #[test]
-    fn parses_proc_net_dev_diskstats_and_ticks() {
-        let net_raw = "\
-Inter-|   Receive                                                |  Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
-    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0
-docker0: 200 2 0 0 0 0 0 0 300 3 0 0 0 0 0 0
-veth12a: 400 4 0 0 0 0 0 0 500 5 0 0 0 0 0 0
-  eth0: 123456 100 0 0 0 0 0 0 654321 200 0 0 0 0 0 0
-wlan0: 5000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0
-";
-        let ifaces = parse_proc_net_dev(net_raw);
-        assert_eq!(ifaces.len(), 2);
-        assert_eq!(ifaces[0], ("eth0".to_string(), 123456, 654321));
-        assert_eq!(ifaces[1], ("wlan0".to_string(), 5000, 2000));
-
-        let disk_raw = "\
- 259       0 nvme0n1 100 0 4000 10 50 0 2000 5 0 10 15
- 259       1 nvme0n1p1 80 0 3000 8 40 0 1500 4 0 8 12
-   8       0 sda 20 0 1000 2 10 0 500 1 0 2 3
-   8       1 sda1 20 0 1000 2 10 0 500 1 0 2 3
-   7       0 loop0 10 0 100 1 0 0 0 0 0 1 1
-";
-        assert_eq!(parse_proc_diskstats(disk_raw), (5000, 2500));
-
-        let stat = "1234 (proc) R 1 1234 1234 0 -1 4194304 10 0 0 0 150 50 0 0 20 0 1 0 987654 12345 100";
-        assert_eq!(parse_proc_stat_ticks(stat), Some((987654, 200)));
-
-        let netstat_raw = "\
-Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
-lo0   16384 <Link#1>                        10000     0     500000    10000     0     500000     0
-en0   1500  <Link#6>      aa:bb:cc:dd:ee:ff 20000     0   10485760    15000     0    2097152     0
-en0   1500  192.168.1/24  192.168.1.42      18000     0    9000000    14000     0    1900000     0
-";
-        let mac_ifaces = parse_macos_netstat_ibn(netstat_raw, Some("en0"));
-        assert_eq!(mac_ifaces, vec![("en0".to_string(), 10485760, 2097152)]);
-    }
-
-    #[test]
-    fn cycle_net_iface_and_reset_session_peaks_work() {
-        let mut tel = SysTelemetry::new();
-        tel.net.available_ifaces = vec!["eth0".to_string(), "wlan0".to_string()];
-        tel.net.iface = "eth0".to_string();
-        tel.net.rx_peak_bps = 5000;
-        tel.net.rx_session_bytes = 99999;
-        tel.cpu_peak_pct = 95;
-        tel.mem_peak_pct = 88;
-
-        assert_eq!(tel.cycle_net_iface(), Some("wlan0".to_string()));
-        assert_eq!(tel.net.iface, "wlan0");
-        assert_eq!(tel.cycle_net_iface(), Some("eth0".to_string()));
-        assert_eq!(tel.net.iface, "eth0");
-
-        tel.reset_session_peaks();
-        assert_eq!(tel.net.rx_session_bytes, 0);
-        assert_eq!(tel.cpu_peak_pct, tel.cpu_total_pct);
-        assert_eq!(tel.mem_peak_pct, tel.mem_pct());
-    }
 }
