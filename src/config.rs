@@ -64,7 +64,7 @@ fn default_wallpaper() -> String {
 }
 
 fn default_wallpaper_fps() -> u8 {
-    20
+    8
 }
 
 fn default_wallpaper_power_save() -> bool {
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn sanitize_clamps_wallpaper_fps_and_defaults_power_save() {
         let mut cfg = TermosConfig::default();
-        assert_eq!(cfg.general.wallpaper_fps, 20);
+        assert_eq!(cfg.general.wallpaper_fps, 8);
         assert!(cfg.general.wallpaper_power_save);
 
         cfg.general.wallpaper_fps = 120;
