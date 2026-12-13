@@ -489,6 +489,7 @@ fn run_os(initial_workspace: Option<usize>, fresh: bool) -> Result<()> {
     } else {
         drop(terminal);
     }
+    sysinfo::SysTelemetry::shutdown_background();
     drop(_term_guard);
 
     #[cfg(unix)]
