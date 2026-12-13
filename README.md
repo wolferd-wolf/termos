@@ -18,6 +18,10 @@ It brings floating & tiled windows, true edge-to-edge fullscreen, 4 virtual work
 
 ## Screenshots
 
+<p align="center">
+  <img src="assets/screenshots/home-desktop.png" alt="TermOS Home Desktop" width="100%" />
+</p>
+
 | Tiled Desktop & Hi-Res Wallpaper | 3-Column App Grid & Dock Pinning |
 | :---: | :---: |
 | ![Tiled Desktop](assets/screenshots/desktop-tiled.png) | ![App Grid](assets/screenshots/apps-grid.png) |
