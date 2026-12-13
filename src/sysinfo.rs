@@ -98,6 +98,14 @@ pub struct SysTelemetry {
     prev_disk_sectors: Option<(u64, u64)>,
     #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     last_disk_sample: Option<Instant>,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    proc_prev_total_cpu_ticks: u64,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    wsl_last_seq: u64,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    wsl_prev_cpu: Option<(u64, u64)>,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    wsl_last_net_sample: Option<Instant>,
     refresh_counter: u64,
 }
 
@@ -138,10 +146,19 @@ impl SysTelemetry {
             manual_net_iface: None,
             prev_disk_sectors: None,
             last_disk_sample: None,
+            proc_prev_total_cpu_ticks: 0,
+            wsl_last_seq: 0,
+            wsl_prev_cpu: None,
+            wsl_last_net_sample: None,
             refresh_counter: 0,
         };
         s.refresh(false);
         s
+    }
+
+    pub fn shutdown_background() {
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        shutdown_wsl_host_worker();
     }
 
     pub fn refresh(&mut self, include_monitor: bool) {
@@ -150,31 +167,169 @@ impl SysTelemetry {
         #[cfg(not(target_os = "macos"))]
         let should_sample_fast = true;
 
-        if should_sample_fast {
-            self.uptime_secs = read_uptime();
-            self.load_avg = read_loadavg();
-            self.sample_cpu();
-            self.sample_mem();
+        let proc_tick = self.refresh_counter.is_multiple_of(4) || self.processes.is_empty();
+        let slow_tick = self.refresh_counter.is_multiple_of(12);
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let mut used_wsl_host = false;
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        if is_wsl() {
+            if let Some(snap) = poll_wsl_host_snapshot()
+                && snap.seq > 0
+            {
+                used_wsl_host = true;
+                if snap.seq > self.wsl_last_seq {
+                    self.apply_wsl_host_snapshot(&snap);
+                    self.wsl_last_seq = snap.seq;
+                }
+                self.load_avg = read_loadavg();
+                if include_monitor && proc_tick {
+                    self.update_linux_total_cpu_ticks_only();
+                    self.sample_processes(64);
+                }
+                if include_monitor && (slow_tick || self.ports.is_empty()) {
+                    self.ports = read_listening_ports();
+                }
+            }
         }
-        if include_monitor && should_sample_fast {
-            self.sample_net();
-            self.sample_disk_io();
-            self.sample_processes(64);
-        }
-        let slow_tick = self.refresh_counter.is_multiple_of(8);
-        if slow_tick {
-            let (bat, chg) = read_battery_status();
-            self.battery_pct = bat;
-            self.battery_charging = chg;
-            self.net_kind = read_network_kind();
-        }
-        if include_monitor && (slow_tick || self.disk_total_gb <= 0.01) {
-            let (used, total) = read_root_disk_gb();
-            self.disk_used_gb = used;
-            self.disk_total_gb = total;
-            self.ports = read_listening_ports();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let used_wsl_host = false;
+
+        if !used_wsl_host {
+            if should_sample_fast {
+                self.uptime_secs = read_uptime();
+                self.load_avg = read_loadavg();
+                self.sample_cpu();
+                self.sample_mem();
+            }
+            if include_monitor && should_sample_fast {
+                self.sample_net();
+                self.sample_disk_io();
+                if proc_tick {
+                    self.sample_processes(64);
+                }
+            }
+            if slow_tick {
+                let (bat, chg) = read_battery_status();
+                self.battery_pct = bat;
+                self.battery_charging = chg;
+                self.net_kind = read_network_kind();
+            }
+            if include_monitor && (slow_tick || self.disk_total_gb <= 0.01) {
+                let (used, total) = read_root_disk_gb();
+                self.disk_used_gb = used;
+                self.disk_total_gb = total;
+                self.ports = read_listening_ports();
+            }
         }
         self.refresh_counter = self.refresh_counter.wrapping_add(1);
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    fn update_linux_total_cpu_ticks_only(&mut self) {
+        if let Ok(raw) = fs::read_to_string("/proc/stat")
+            && let Some(line) = raw.lines().next()
+            && line.starts_with("cpu")
+        {
+            let total: u64 = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|v| v.parse::<u64>().ok())
+                .fold(0u64, u64::saturating_add);
+            self.prev_total_cpu_ticks = total;
+        }
+    }
+
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    fn apply_wsl_host_snapshot(&mut self, snap: &WslHostSnapshot) {
+        if snap.uptime_secs > 0 {
+            self.uptime_secs = snap.uptime_secs;
+        }
+        if let Some((idle, total, cores)) = snap.cpu_times {
+            let ncpu = cores.max(1);
+            if let Some((prev_idle, prev_total)) = self.wsl_prev_cpu {
+                let d_total = total.saturating_sub(prev_total);
+                if d_total > 0 {
+                    let d_idle = idle.saturating_sub(prev_idle);
+                    let pct = d_total
+                        .saturating_sub(d_idle)
+                        .saturating_mul(100)
+                        .checked_div(d_total)
+                        .unwrap_or(0)
+                        .min(100) as u16;
+                    self.cpu_total_pct = pct;
+                    self.cpu_peak_pct = self.cpu_peak_pct.max(pct);
+                    self.cpu_cores_pct = vec![pct; ncpu];
+                    push_capped(&mut self.cpu_history, pct as u64, HISTORY_CAP);
+                }
+            } else {
+                self.cpu_cores_pct = vec![self.cpu_total_pct; ncpu];
+            }
+            self.wsl_prev_cpu = Some((idle, total));
+        }
+
+        if let Some((total_mb, used_mb, swap_total_mb, swap_used_mb)) = snap.mem_mb {
+            self.mem_total_mb = total_mb;
+            self.mem_used_mb = used_mb.min(total_mb);
+            self.swap_total_mb = swap_total_mb;
+            self.swap_used_mb = swap_used_mb.min(swap_total_mb);
+            let pct_u16 = self.mem_pct();
+            self.mem_peak_pct = self.mem_peak_pct.max(pct_u16);
+            push_capped(&mut self.mem_history, pct_u16 as u64, HISTORY_CAP);
+        }
+
+        if let Some((bat, chg)) = snap.battery {
+            self.battery_pct = bat;
+            self.battery_charging = chg;
+        }
+
+        if let Some((used_bytes, total_bytes)) = snap.disk_cap_bytes
+            && total_bytes > 0
+        {
+            let gib = 1_073_741_824.0;
+            self.disk_used_gb = used_bytes as f64 / gib;
+            self.disk_total_gb = total_bytes as f64 / gib;
+        }
+
+        if let Some((read_bps, write_bps)) = snap.disk_io_bps {
+            self.disk_io.read_bytes_per_sec = read_bps;
+            self.disk_io.write_bytes_per_sec = write_bps;
+            self.disk_io.read_peak_bps = self.disk_io.read_peak_bps.max(read_bps);
+            self.disk_io.write_peak_bps = self.disk_io.write_peak_bps.max(write_bps);
+            push_capped(&mut self.disk_io.read_history, read_bps, HISTORY_CAP);
+            push_capped(&mut self.disk_io.write_history, write_bps, HISTORY_CAP);
+        }
+
+        if !snap.net_counters.is_empty() {
+            let now = snap.sampled_at;
+            let dt = self
+                .wsl_last_net_sample
+                .map(|prev| now.duration_since(prev).as_secs_f64().max(0.2))
+                .unwrap_or(1.0);
+            self.wsl_last_net_sample = Some(now);
+
+            let counters: Vec<(String, u64, u64)> = snap
+                .net_counters
+                .iter()
+                .map(|(n, rx, tx, _)| (n.clone(), *rx, *tx))
+                .collect();
+            self.apply_net_counters(&counters, dt);
+
+            let has_wifi = snap.net_counters.iter().any(|(_, _, _, k)| *k == NetKind::Wifi);
+            let active_kind = snap
+                .net_counters
+                .iter()
+                .find(|(n, _, _, _)| n == &self.net.iface)
+                .map(|(_, _, _, k)| *k)
+                .unwrap_or(if has_wifi {
+                    NetKind::Wifi
+                } else {
+                    NetKind::Ethernet
+                });
+            self.net_kind = active_kind;
+        } else {
+            self.net_kind = NetKind::Offline;
+        }
     }
 
     pub fn cycle_net_iface(&mut self) -> Option<String> {
@@ -553,6 +708,10 @@ impl SysTelemetry {
             .map(|raw| parse_proc_net_dev(&raw))
             .unwrap_or_default();
 
+        self.apply_net_counters(&counters, dt);
+    }
+
+    fn apply_net_counters(&mut self, counters: &[(String, u64, u64)], dt: f64) {
         if counters.is_empty() {
             self.net.rx_bytes_per_sec = 0;
             self.net.tx_bytes_per_sec = 0;
@@ -565,7 +724,7 @@ impl SysTelemetry {
 
         let mut rates: Vec<(String, u64, u64, u64, u64)> = Vec::with_capacity(counters.len());
         let has_prev = !self.prev_net_counters.is_empty();
-        for (iface, rx, tx) in &counters {
+        for (iface, rx, tx) in counters {
             let (d_rx, d_tx) = if has_prev {
                 if let Some(&(prx, ptx)) = self.prev_net_counters.get(iface) {
                     (rx.saturating_sub(prx), tx.saturating_sub(ptx))
@@ -715,8 +874,16 @@ impl SysTelemetry {
             let Ok(entries) = fs::read_dir("/proc") else {
                 return;
             };
-            let num_cores = self.cpu_cores_pct.len().max(1) as f64;
-            let total_delta = self.last_total_cpu_delta;
+            let num_cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or_else(|_| self.cpu_cores_pct.len().max(1)) as f64;
+            let cur_total_ticks = self.prev_total_cpu_ticks;
+            let total_delta = if self.proc_prev_total_cpu_ticks > 0 {
+                cur_total_ticks.saturating_sub(self.proc_prev_total_cpu_ticks)
+            } else {
+                self.last_total_cpu_delta
+            };
+            self.proc_prev_total_cpu_ticks = cur_total_ticks;
             let mut list = Vec::new();
             let mut next_proc_ticks = HashMap::new();
 
@@ -1522,6 +1689,388 @@ pub fn adjust_audio_volume(delta_pct: i8) {
 }
 
 
+// --- WSL2 Windows host telemetry bridge ---
+
+pub fn is_wsl() -> bool {
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        static IS_WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_WSL.get_or_init(|| {
+            let check = |path: &str| {
+                fs::read_to_string(path)
+                    .map(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        lower.contains("microsoft") || lower.contains("wsl")
+                    })
+                    .unwrap_or(false)
+            };
+            check("/proc/sys/kernel/osrelease") || check("/proc/version")
+        })
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone)]
+struct WslHostSnapshot {
+    seq: u64,
+    sampled_at: Instant,
+    cpu_times: Option<(u64, u64, usize)>,
+    mem_mb: Option<(u64, u64, u64, u64)>,
+    uptime_secs: u64,
+    battery: Option<(Option<u8>, bool)>,
+    disk_cap_bytes: Option<(u64, u64)>,
+    disk_io_bps: Option<(u64, u64)>,
+    net_counters: Vec<(String, u64, u64, NetKind)>,
+}
+
+impl Default for WslHostSnapshot {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            sampled_at: Instant::now(),
+            cpu_times: None,
+            mem_mb: None,
+            uptime_secs: 0,
+            battery: None,
+            disk_cap_bytes: None,
+            disk_io_bps: None,
+            net_counters: Vec::new(),
+        }
+    }
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn parse_wsl_host_line(line: &str, draft: &mut WslHostSnapshot) -> bool {
+    let trimmed = line.trim();
+    if trimmed == "END" {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    match parts.first().copied() {
+        Some("CPU") if parts.len() >= 4 => {
+            if let (Ok(idle), Ok(total), Ok(cores)) = (
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
+                parts[3].parse::<usize>(),
+            ) {
+                draft.cpu_times = Some((idle, total, cores.max(1)));
+            }
+        }
+        Some("MEM") if parts.len() >= 5 => {
+            if let (Ok(tot), Ok(used), Ok(sw_tot), Ok(sw_used)) = (
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
+                parts[3].parse::<u64>(),
+                parts[4].parse::<u64>(),
+            ) {
+                draft.mem_mb = Some((tot, used, sw_tot, sw_used));
+            }
+        }
+        Some("UP") if parts.len() >= 2 => {
+            if let Ok(up) = parts[1].parse::<u64>() {
+                draft.uptime_secs = up;
+            }
+        }
+        Some("BAT") if parts.len() >= 3 => {
+            let pct = parts[1]
+                .parse::<i16>()
+                .ok()
+                .filter(|&v| (0..=100).contains(&v))
+                .map(|v| v as u8);
+            let chg = parts[2] == "1";
+            draft.battery = Some((pct, chg));
+        }
+        Some("DISKCAP") if parts.len() >= 3 => {
+            if let (Ok(used), Ok(tot)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
+                draft.disk_cap_bytes = Some((used, tot));
+            }
+        }
+        Some("DISKIO") if parts.len() >= 3 => {
+            if let (Ok(r), Ok(w)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
+                draft.disk_io_bps = Some((r, w));
+            }
+        }
+        Some("NET") if parts.len() >= 5 => {
+            let name = crate::notifications::sanitize_ipc_text(parts[1].trim());
+            if !name.is_empty()
+                && let (Ok(rx), Ok(tx)) = (parts[2].parse::<u64>(), parts[3].parse::<u64>())
+            {
+                let kind = if parts[4] == "wifi" {
+                    NetKind::Wifi
+                } else {
+                    NetKind::Ethernet
+                };
+                draft.net_counters.push((name, rx, tx, kind));
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+static WSL_HOST_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn find_wsl_powershell() -> Option<&'static str> {
+    const CANDIDATES: [&str; 2] = [
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "/mnt/c/Program Files/PowerShell/7/pwsh.exe",
+    ];
+    for c in CANDIDATES {
+        if std::path::Path::new(c).is_file() {
+            return Some(c);
+        }
+    }
+    Some("powershell.exe")
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+const WSL_HOST_PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class TermosWinHost {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME { public uint Low; public uint High; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SYSTEM_POWER_STATUS {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public uint BatteryLifeTime;
+        public uint BatteryFullLifeTime;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX mem);
+    [DllImport("kernel32.dll")]
+    public static extern ulong GetTickCount64();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS sps);
+
+    public static string CpuLine() {
+        FILETIME i, k, u;
+        if (!GetSystemTimes(out i, out k, out u)) return "";
+        ulong idle = ((ulong)i.High << 32) | i.Low;
+        ulong total = (((ulong)k.High << 32) | k.Low) + (((ulong)u.High << 32) | u.Low);
+        return "CPU|" + idle + "|" + total + "|" + Environment.ProcessorCount;
+    }
+    public static string MemLine() {
+        var m = new MEMORYSTATUSEX();
+        m.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (!GlobalMemoryStatusEx(ref m)) return "";
+        ulong mib = 1048576UL;
+        ulong tot = m.ullTotalPhys / mib;
+        ulong used = (m.ullTotalPhys > m.ullAvailPhys ? m.ullTotalPhys - m.ullAvailPhys : 0UL) / mib;
+        ulong swTot = (m.ullTotalPageFile > m.ullTotalPhys ? m.ullTotalPageFile - m.ullTotalPhys : 0UL) / mib;
+        ulong pgUsed = m.ullTotalPageFile > m.ullAvailPageFile ? m.ullTotalPageFile - m.ullAvailPageFile : 0UL;
+        ulong phUsed = m.ullTotalPhys > m.ullAvailPhys ? m.ullTotalPhys - m.ullAvailPhys : 0UL;
+        ulong swUsed = (pgUsed > phUsed ? pgUsed - phUsed : 0UL) / mib;
+        return "MEM|" + tot + "|" + used + "|" + swTot + "|" + swUsed;
+    }
+    public static string BatLine() {
+        SYSTEM_POWER_STATUS s;
+        if (!GetSystemPowerStatus(out s)) return "BAT|-1|0";
+        if (s.BatteryFlag == 128 || s.BatteryLifePercent > 100) return "BAT|-1|0";
+        int chg = (s.ACLineStatus == 1 || (s.BatteryFlag & 8) != 0) ? 1 : 0;
+        return "BAT|" + s.BatteryLifePercent + "|" + chg;
+    }
+    public static string UpLine() {
+        return "UP|" + (GetTickCount64() / 1000UL);
+    }
+}
+"@
+$rdCounter = $null; $wrCounter = $null
+try {
+    $rdCounter = New-Object System.Diagnostics.PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total")
+    $wrCounter = New-Object System.Diagnostics.PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total")
+    $null = $rdCounter.NextValue()
+    $null = $wrCounter.NextValue()
+} catch {}
+$tick = 0
+while ($true) {
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        $c = [TermosWinHost]::CpuLine(); if ($c) { $lines.Add($c) }
+        $m = [TermosWinHost]::MemLine(); if ($m) { $lines.Add($m) }
+        $lines.Add([TermosWinHost]::UpLine())
+        if ($tick % 5 -eq 0) {
+            $lines.Add([TermosWinHost]::BatLine())
+            try {
+                $drv = [System.IO.DriveInfo]::new("C")
+                if ($drv.IsReady -and $drv.TotalSize -gt 0) {
+                    $used = $drv.TotalSize - $drv.AvailableFreeSpace
+                    $lines.Add("DISKCAP|" + $used + "|" + $drv.TotalSize)
+                }
+            } catch {}
+        }
+        if ($rdCounter -and $wrCounter) {
+            try {
+                $r = [long][Math]::Max(0, [Math]::Round($rdCounter.NextValue()))
+                $w = [long][Math]::Max(0, [Math]::Round($wrCounter.NextValue()))
+                $lines.Add("DISKIO|" + $r + "|" + $w)
+            } catch {}
+        }
+        try {
+            foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                if ($ni.OperationalStatus -ne 'Up') { continue }
+                $t = $ni.NetworkInterfaceType.ToString()
+                if ($t -eq 'Loopback' -or $t -eq 'Tunnel') { continue }
+                $st = $ni.GetIPStatistics()
+                $rx = [long]$st.BytesReceived
+                $tx = [long]$st.BytesSent
+                if ($rx -gt 0 -or $tx -gt 0) {
+                    $nm = $ni.Name.Replace('|', ' ')
+                    $kind = if ($t -eq 'Wireless80211') { 'wifi' } else { 'eth' }
+                    $lines.Add("NET|" + $nm + "|" + $rx + "|" + $tx + "|" + $kind)
+                }
+            }
+        } catch {}
+        $lines.Add("END")
+        [Console]::Out.WriteLine(($lines -join "`n"))
+        [Console]::Out.Flush()
+    } catch { break }
+    $tick++
+    Start-Sleep -Milliseconds 1000
+}
+"#;
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn poll_wsl_host_snapshot() -> Option<WslHostSnapshot> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<WslHostSnapshot>> =
+        std::sync::OnceLock::new();
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(WslHostSnapshot::default()));
+    STARTED.get_or_init(|| {
+        let Some(ps_bin) = find_wsl_powershell() else {
+            return;
+        };
+        let child_slot = WSL_HOST_CHILD.get_or_init(|| std::sync::Mutex::new(None));
+        std::thread::spawn(move || {
+            let encoded_cmd = encode_powershell_utf16le_base64(WSL_HOST_PS_SCRIPT);
+            let Ok(mut child) = Command::new(ps_bin)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded_cmd,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            };
+            if let Ok(mut slot) = child_slot.lock() {
+                *slot = Some(child);
+            }
+
+            let reader = BufReader::new(stdout);
+            let mut draft = WslHostSnapshot::default();
+            let mut seq = 0u64;
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                if parse_wsl_host_line(&line, &mut draft) {
+                    seq = seq.saturating_add(1);
+                    let now = Instant::now();
+                    if let Ok(mut guard) = cache.lock() {
+                        if draft.battery.is_none() {
+                            draft.battery = guard.battery;
+                        }
+                        if draft.disk_cap_bytes.is_none() {
+                            draft.disk_cap_bytes = guard.disk_cap_bytes;
+                        }
+                        draft.seq = seq;
+                        draft.sampled_at = now;
+                        *guard = draft;
+                    }
+                    draft = WslHostSnapshot::default();
+                }
+            }
+            shutdown_wsl_host_worker();
+        });
+    });
+
+    cache.lock().ok().map(|g| g.clone())
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn shutdown_wsl_host_worker() {
+    if let Some(slot) = WSL_HOST_CHILD.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 // --- Windows telemetry & parsers ---
 
 #[cfg(target_os = "windows")]
@@ -2314,5 +2863,63 @@ en0   1500  192.168.1/24  192.168.1.42      18000     0    9000000    14000     
         assert_eq!(ports[0].port, 3000);
         assert_eq!(ports[0].process, "node");
         assert_eq!(ports[1].port, 5353);
+    }
+
+    #[test]
+    fn parses_and_applies_wsl_host_snapshots() {
+        let mut tel = SysTelemetry::new();
+        let t0 = Instant::now();
+
+        let mut s1 = WslHostSnapshot::default();
+        for line in [
+            "CPU|1000|2000|8",
+            "MEM|16384|8192|4096|512",
+            "UP|3600",
+            "BAT|78|1",
+            "DISKCAP|214748364800|536870912000",
+            "DISKIO|1048576|524288",
+            "NET|Wi-Fi|1000000|200000|wifi",
+            "END",
+        ] {
+            parse_wsl_host_line(line, &mut s1);
+        }
+        s1.seq = 1;
+        s1.sampled_at = t0;
+        tel.apply_wsl_host_snapshot(&s1);
+
+        assert_eq!(tel.mem_total_mb, 16384);
+        assert_eq!(tel.mem_used_mb, 8192);
+        assert_eq!(tel.mem_pct(), 50);
+        assert_eq!(tel.uptime_secs, 3600);
+        assert_eq!(tel.battery_pct, Some(78));
+        assert!(tel.battery_charging);
+        assert!((tel.disk_used_gb - 200.0).abs() < 0.01);
+        assert!((tel.disk_total_gb - 500.0).abs() < 0.01);
+        assert_eq!(tel.disk_io.read_bytes_per_sec, 1_048_576);
+        assert_eq!(tel.disk_io.write_bytes_per_sec, 524_288);
+        assert_eq!(tel.net.iface, "Wi-Fi");
+        assert_eq!(tel.net_kind, NetKind::Wifi);
+
+        let mut s2 = WslHostSnapshot::default();
+        for line in [
+            "CPU|1300|2400|8",
+            "MEM|16384|9830|4096|512",
+            "UP|3601",
+            "DISKIO|2097152|1048576",
+            "NET|Wi-Fi|3097152|712000|wifi",
+            "END",
+        ] {
+            parse_wsl_host_line(line, &mut s2);
+        }
+        s2.seq = 2;
+        s2.sampled_at = t0 + std::time::Duration::from_secs(1);
+        tel.apply_wsl_host_snapshot(&s2);
+
+        assert_eq!(tel.cpu_total_pct, 25);
+        assert_eq!(tel.cpu_cores_pct.len(), 8);
+        assert_eq!(tel.net.rx_bytes_per_sec, 2_097_152);
+        assert_eq!(tel.net.tx_bytes_per_sec, 512_000);
+        assert_eq!(tel.disk_io.read_bytes_per_sec, 2_097_152);
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
     }
 }
