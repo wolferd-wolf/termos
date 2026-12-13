@@ -1,4 +1,5 @@
 pub mod git_view;
+pub mod monitor_flow;
 pub mod monitor_view;
 pub mod notes_view;
 pub mod settings_view;
@@ -42,6 +43,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.git_diff_area = None;
     app.hits.monitor_tabs.clear();
     app.hits.monitor_kill_btns.clear();
+    app.hits.monitor_iface_btn = None;
+    app.hits.monitor_metric_pills.clear();
+    app.hits.monitor_scale_btn = None;
+    app.hits.monitor_layout_btn = None;
+    app.hits.monitor_theme_btn = None;
+    app.hits.monitor_sort_btn = None;
+    app.hits.monitor_filter_btn = None;
+    app.hits.monitor_theme_modal = None;
+    app.hits.monitor_theme_rows.clear();
     app.hits.notes_sidebar_rows.clear();
     app.hits.notes_checkboxes.clear();
     app.hits.notes_new_btn = None;

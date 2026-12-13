@@ -34,6 +34,8 @@ pub struct GeneralConfig {
     pub code_editor: Option<String>,
     #[serde(default)]
     pub pinned_builtins: Option<Vec<String>>,
+    #[serde(default = "default_monitor_theme")]
+    pub monitor_theme: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,6 +71,10 @@ fn default_wallpaper_power_save() -> bool {
     true
 }
 
+fn default_monitor_theme() -> String {
+    "termos-sync".to_string()
+}
+
 impl Default for GeneralConfig {
     fn default() -> Self {
         let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
@@ -83,6 +89,7 @@ impl Default for GeneralConfig {
             git_client: None,
             code_editor: None,
             pinned_builtins: None,
+            monitor_theme: default_monitor_theme(),
         }
     }
 }
@@ -113,6 +120,7 @@ impl Default for TermosConfig {
                 git_client: None,
                 code_editor: None,
                 pinned_builtins: None,
+                monitor_theme: default_monitor_theme(),
             },
             theme: ThemeConfig {
                 name: "monochrome-graphite".to_string(),
@@ -470,6 +478,12 @@ impl TermosConfig {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| matches!(s.as_str(), "hx" | "nvim" | "micro"));
+        let mt = self.general.monitor_theme.trim().to_ascii_lowercase();
+        if crate::ui::monitor_flow::is_valid_flow_theme_slug(&mt) {
+            self.general.monitor_theme = mt;
+        } else {
+            self.general.monitor_theme = default_monitor_theme();
+        }
         self.theme.name = crate::notifications::sanitize_ipc_text(&self.theme.name)
             .chars()
             .take(64)
@@ -631,5 +645,19 @@ mod tests {
         let parsed: TermosConfig = toml::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.general.wallpaper_fps, 0);
         assert!(!parsed.general.wallpaper_power_save);
+    }
+
+    #[test]
+    fn sanitize_validates_monitor_theme_slug() {
+        let mut cfg = TermosConfig::default();
+        assert_eq!(cfg.general.monitor_theme, "termos-sync");
+
+        cfg.general.monitor_theme = "  Tokyo-Night ".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.general.monitor_theme, "tokyo-night");
+
+        cfg.general.monitor_theme = "not-a-real-theme".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.general.monitor_theme, "termos-sync");
     }
 }
