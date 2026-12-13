@@ -798,3 +798,651 @@ fn draw_compact_view(frame: &mut Frame, app: &App, ft: &FlowTheme, area: Rect) {
 fn compact_rate(bytes_per_sec: u64, bits: bool) -> String {
     let (n, u) = format_rate(bytes_per_sec, bits);
     let short_u = u.trim_end_matches("/s").trim_end_matches('B').trim_end_matches('b');
+    let suffix = if short_u.is_empty() {
+        if bits { "b" } else { "B" }
+    } else {
+        short_u
+    };
+    format!("{n}{suffix}")
+}
+
+fn draw_mini_view(frame: &mut Frame, app: &App, ft: &FlowTheme, area: Rect) {
+    let bits = app.monitor_use_bits;
+    let (rx, tx) = if area.width < 62 {
+        (
+            compact_rate(app.telemetry.net.rx_bytes_per_sec, bits),
+            compact_rate(app.telemetry.net.tx_bytes_per_sec, bits),
+        )
+    } else {
+        (
+            format_rate_string(app.telemetry.net.rx_bytes_per_sec, bits),
+            format_rate_string(app.telemetry.net.tx_bytes_per_sec, bits),
+        )
+    };
+    let mut spans = vec![
+        Span::styled(" CPU ", Style::default().fg(ft.muted)),
+        Span::styled(
+            format!("{}%", app.telemetry.cpu_total_pct),
+            Style::default().fg(ft.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ RAM ", Style::default().fg(ft.muted)),
+        Span::styled(
+            format!("{}%", app.telemetry.mem_pct()),
+            Style::default().fg(ft.primary).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let net_seg_len = 8 + rx.chars().count() + tx.chars().count();
+    let cur_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if cur_len + net_seg_len <= area.width as usize {
+        spans.push(Span::styled(" │ NET ", Style::default().fg(ft.muted)));
+        spans.push(Span::styled(format!("↓{rx} "), Style::default().fg(ft.primary)));
+        spans.push(Span::styled(format!("↑{tx}"), Style::default().fg(ft.secondary)));
+    }
+    let disk_lbl = format!("{}%", app.telemetry.disk_pct());
+    let disk_seg_len = 8 + disk_lbl.chars().count();
+    let cur_len2: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if cur_len2 + disk_seg_len <= area.width as usize {
+        spans.push(Span::styled(" │ DSK ", Style::default().fg(ft.muted)));
+        spans.push(Span::styled(disk_lbl, Style::default().fg(ft.peak)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(ft.surface)),
+        area,
+    );
+}
+
+fn draw_monitor_tabs(frame: &mut Frame, app: &mut App, ft: &FlowTheme, area: Rect) {
+    frame.render_widget(Block::default().style(Style::default().bg(ft.bg)), area);
+    let tabs = [
+        (0usize, format!(" Processes ({}) ", app.telemetry.processes.len())),
+        (1usize, format!(" Open Ports ({}) ", app.telemetry.ports.len())),
+    ];
+    let mut x = area.x + 1;
+    let right_edge = area.x.saturating_add(area.width);
+    for (idx, label) in tabs {
+        if x >= right_edge {
+            break;
+        }
+        let w = (label.chars().count() as u16).min(right_edge.saturating_sub(x));
+        if w == 0 {
+            break;
+        }
+        let rect = Rect::new(x, area.y, w, 1);
+        app.hits.monitor_tabs.push((rect, idx));
+        let active = app.monitor_tab == idx;
+        let style = if active {
+            Style::default()
+                .bg(ft.primary)
+                .fg(ft.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(ft.bg).fg(ft.dim)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        x += w + 1;
+    }
+
+    if app.monitor_tab == 0 {
+        let sort_lbl = format!(" Sort: {} ", app.monitor_proc_sort.label());
+        let sw = sort_lbl.chars().count() as u16;
+        if x + sw + 2 < right_edge {
+            let sr = Rect::new(x, area.y, sw, 1);
+            app.hits.monitor_sort_btn = Some(sr);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    sort_lbl,
+                    Style::default().bg(ft.surface).fg(ft.secondary),
+                )),
+                sr,
+            );
+        }
+    }
+
+    let search_w = 22u16;
+    if area.width > (x - area.x) + search_w + 2 {
+        let sr = Rect::new(area.x + area.width - search_w - 1, area.y, search_w, 1);
+        let clean_q = crate::notifications::sanitize_ipc_text(&app.monitor_query);
+        let q_max = search_w.saturating_sub(5) as usize;
+        let q_chars: Vec<char> = clean_q.chars().collect();
+        let q_shown = if q_max == 0 {
+            String::new()
+        } else if q_chars.len() <= q_max {
+            clean_q
+        } else {
+            let tail: String = q_chars[q_chars.len() - q_max.saturating_sub(1)..].iter().collect();
+            format!("…{tail}")
+        };
+        let text = if app.monitor_query.is_empty() && !app.monitor_search_active {
+            " / Filter".to_string()
+        } else if app.monitor_search_active {
+            format!(" / {q_shown}▏")
+        } else {
+            format!(" / {q_shown}")
+        };
+        app.hits.monitor_filter_btn = Some(sr);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                text,
+                Style::default()
+                    .bg(ft.surface)
+                    .fg(if app.monitor_search_active { ft.text } else { ft.muted }),
+            )),
+            sr,
+        );
+    }
+}
+
+fn draw_processes_table(frame: &mut Frame, app: &mut App, ft: &FlowTheme, area: Rect) {
+    let filtered = app.sorted_filtered_processes();
+
+    if area.height < 2 {
+        return;
+    }
+
+    let sort_mark = |target: ProcSort, label: &str| -> String {
+        if app.monitor_proc_sort == target {
+            format!("{label}▾")
+        } else {
+            label.to_string()
+        }
+    };
+
+    let compact_cols = area.width < 68;
+    let hdr_text = if compact_cols {
+        format!(
+            "  {:<6} {:<14} {:>7} {:>8}",
+            sort_mark(ProcSort::Pid, "PID"),
+            "Process",
+            sort_mark(ProcSort::Cpu, "CPU%"),
+            sort_mark(ProcSort::Memory, "Mem"),
+        )
+    } else {
+        format!(
+            "   {:<8} {:<22} {:<6} {:>7} {:<7} {:>9}",
+            sort_mark(ProcSort::Pid, "PID"),
+            "Process",
+            "State",
+            sort_mark(ProcSort::Cpu, "CPU%"),
+            "Threads",
+            sort_mark(ProcSort::Memory, "Memory"),
+        )
+    };
+    let hdr = Line::from(Span::styled(
+        hdr_text,
+        Style::default().fg(ft.muted).add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(hdr), Rect::new(area.x, area.y, area.width, 1));
+
+    let max_rows = (area.height - 1) as usize;
+    let selected = app.proc_selected.min(filtered.len().saturating_sub(1));
+    let start = if selected >= max_rows && max_rows > 0 {
+        selected + 1 - max_rows
+    } else {
+        0
+    };
+
+    for (offset, (idx, proc_item)) in filtered
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_rows)
+        .enumerate()
+    {
+        let y = area.y + 1 + offset as u16;
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        app.hits.monitor_rows.push((row_rect, idx));
+
+        let is_sel = idx == selected;
+        let bg = if is_sel { ft.surface } else { ft.bg };
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), row_rect);
+
+        let state_color = match proc_item.state {
+            'R' => ft.primary,
+            'Z' => ft.peak,
+            _ => ft.muted,
+        };
+        let cpu_color = if proc_item.cpu_pct >= 50.0 {
+            ft.peak
+        } else if proc_item.cpu_pct >= 10.0 {
+            ft.secondary
+        } else {
+            ft.dim
+        };
+        let line = if compact_cols {
+            let name: String = proc_item.name.chars().take(13).collect();
+            Line::from(vec![
+                Span::styled(
+                    if is_sel { "▌" } else { " " },
+                    Style::default().fg(ft.primary).bg(bg),
+                ),
+                Span::styled(
+                    format!(" {:<6} ", proc_item.pid),
+                    Style::default().fg(ft.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{name:<14} "),
+                    Style::default()
+                        .fg(if is_sel { ft.text } else { ft.dim })
+                        .bg(bg)
+                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    format!("{:>6.1}% ", proc_item.cpu_pct),
+                    Style::default().fg(cpu_color).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:>5.1}M", proc_item.mem_mb),
+                    Style::default().fg(ft.text).bg(bg),
+                ),
+            ])
+        } else {
+            let name: String = proc_item.name.chars().take(21).collect();
+            Line::from(vec![
+                Span::styled(
+                    if is_sel { "▌ " } else { "  " },
+                    Style::default().fg(ft.primary).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<8} ", proc_item.pid),
+                    Style::default().fg(ft.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{name:<22} "),
+                    Style::default()
+                        .fg(if is_sel { ft.text } else { ft.dim })
+                        .bg(bg)
+                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    format!("● {:<4} ", proc_item.state),
+                    Style::default().fg(state_color).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:>6.1}% ", proc_item.cpu_pct),
+                    Style::default().fg(cpu_color).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<7} ", proc_item.threads),
+                    Style::default().fg(ft.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:>6.1} MB", proc_item.mem_mb),
+                    Style::default().fg(ft.text).bg(bg),
+                ),
+            ])
+        };
+        frame.render_widget(Paragraph::new(line), row_rect);
+
+        let kill_lbl = " Kill ";
+        let kw = kill_lbl.chars().count() as u16;
+        if area.width > 72 {
+            let kr = Rect::new(area.x + area.width - kw - 1, y, kw, 1);
+            app.hits.monitor_kill_btns.push((kr, proc_item.pid));
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    kill_lbl,
+                    Style::default().bg(ft.surface).fg(ft.peak),
+                )),
+                kr,
+            );
+        }
+    }
+}
+
+fn draw_ports_table(frame: &mut Frame, app: &mut App, ft: &FlowTheme, area: Rect) {
+    if area.height < 2 {
+        return;
+    }
+
+    let hdr = Line::from(Span::styled(
+        format!(
+            "   {:<8} {:<8} {:<20} {:<20} {:<8}",
+            "Proto", "Port", "Address", "Process", "PID"
+        ),
+        Style::default().fg(ft.muted).add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(hdr), Rect::new(area.x, area.y, area.width, 1));
+
+    if app.telemetry.ports.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "   No listening TCP/UDP ports detected.",
+                Style::default().fg(ft.muted),
+            )),
+            Rect::new(area.x, area.y + 1, area.width, 1),
+        );
+        return;
+    }
+
+    let max_rows = (area.height - 1) as usize;
+    let selected = app
+        .port_selected
+        .min(app.telemetry.ports.len().saturating_sub(1));
+    let start = if selected >= max_rows && max_rows > 0 {
+        selected + 1 - max_rows
+    } else {
+        0
+    };
+
+    for (offset, (idx, entry)) in app
+        .telemetry
+        .ports
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_rows)
+        .enumerate()
+    {
+        let y = area.y + 1 + offset as u16;
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        app.hits.monitor_rows.push((row_rect, idx));
+
+        let is_sel = idx == selected;
+        let bg = if is_sel { ft.surface } else { ft.bg };
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), row_rect);
+
+        let pid_str = entry
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let addr: String = entry.bind_addr.chars().take(19).collect();
+        let proc_name: String = entry.process.chars().take(19).collect();
+
+        let line = Line::from(vec![
+            Span::styled(
+                if is_sel { "▌ " } else { "  " },
+                Style::default().fg(ft.primary).bg(bg),
+            ),
+            Span::styled(
+                format!("{:<8} ", entry.proto),
+                Style::default().fg(ft.muted).bg(bg),
+            ),
+            Span::styled(
+                format!(":{:<7} ", entry.port),
+                Style::default()
+                    .fg(ft.primary)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{addr:<20} "),
+                Style::default().fg(ft.dim).bg(bg),
+            ),
+            Span::styled(
+                format!("{proc_name:<20} "),
+                Style::default().fg(ft.text).bg(bg),
+            ),
+            Span::styled(
+                format!("{pid_str:<8}"),
+                Style::default().fg(ft.muted).bg(bg),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), row_rect);
+
+        if let Some(pid) = entry.pid {
+            let kill_lbl = " Kill ";
+            let kw = kill_lbl.chars().count() as u16;
+            if area.width > 68 {
+                let kr = Rect::new(area.x + area.width - kw - 1, y, kw, 1);
+                app.hits.monitor_kill_btns.push((kr, pid));
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        kill_lbl,
+                        Style::default().bg(ft.surface).fg(ft.peak),
+                    )),
+                    kr,
+                );
+            }
+        }
+    }
+}
+
+fn draw_monitor_footer(frame: &mut Frame, app: &App, ft: &FlowTheme, area: Rect) {
+    frame.render_widget(Block::default().style(Style::default().bg(ft.surface)), area);
+    let hints = [
+        ("Tab", "Metric"),
+        ("m", "Mode"),
+        ("t", "Theme"),
+        ("s", "Sort"),
+        ("/", "Filter"),
+        ("x", "Kill"),
+        ("S", "Scale"),
+        ("G", "Grid"),
+        ("b", "Bits"),
+        ("i", "If"),
+        ("r", "Rst"),
+    ];
+    let mut spans = vec![Span::styled(" ", Style::default().bg(ft.surface))];
+    let mut used = 1usize;
+    let right = format!("{} ", app.telemetry.hostname);
+    let rw = right.chars().count();
+    let show_host = (area.width as usize) >= rw + 28;
+    let hint_budget = if show_host {
+        (area.width as usize).saturating_sub(rw + 1)
+    } else {
+        area.width as usize
+    };
+
+    for (k, d) in hints {
+        let seg_len = k.chars().count() + d.chars().count() + 4;
+        if used + seg_len > hint_budget {
+            break;
+        }
+        spans.push(Span::styled(
+            format!(" {k} "),
+            Style::default().bg(ft.bg).fg(ft.text),
+        ));
+        spans.push(Span::styled(
+            format!("{d} "),
+            Style::default().bg(ft.surface).fg(ft.muted),
+        ));
+        used += seg_len;
+    }
+
+    if show_host && (area.width as usize) > used + rw {
+        let pad = (area.width as usize) - used - rw;
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(ft.surface)));
+        spans.push(Span::styled(
+            right,
+            Style::default().bg(ft.surface).fg(ft.dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_theme_picker_modal(frame: &mut Frame, app: &mut App, ft: &FlowTheme, area: Rect) {
+    let modal_w = 64u16.min(area.width.saturating_sub(4));
+    let modal_h = (FLOW_THEMES.len() as u16 + 5).min(area.height.saturating_sub(2));
+    if modal_w < 28 || modal_h < 8 {
+        return;
+    }
+    let mx = area.x + (area.width - modal_w) / 2;
+    let my = area.y + (area.height - modal_h) / 2;
+    let modal_rect = Rect::new(mx, my, modal_w, modal_h);
+    app.hits.monitor_theme_modal = Some(modal_rect);
+
+    frame.render_widget(Clear, modal_rect);
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " themes ",
+                Style::default()
+                    .fg(ft.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("choose a palette ", Style::default().fg(ft.dim)),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ft.border_focus))
+        .style(Style::default().bg(ft.bg));
+    let inner = block.inner(modal_rect);
+    frame.render_widget(block, modal_rect);
+
+    let active_idx = flow_theme_index(&app.monitor_flow_theme);
+    let visible = inner.height.saturating_sub(2) as usize;
+    let start_idx = if visible >= FLOW_THEMES.len() {
+        0
+    } else {
+        active_idx
+            .saturating_sub(visible / 2)
+            .min(FLOW_THEMES.len().saturating_sub(visible))
+    };
+
+    for (offset, (i, theme_item)) in FLOW_THEMES
+        .iter()
+        .enumerate()
+        .skip(start_idx)
+        .take(visible)
+        .enumerate()
+    {
+        let resolved = resolve_flow_theme(theme_item.slug);
+        let y = inner.y + offset as u16;
+        let row_r = Rect::new(inner.x, y, inner.width, 1);
+        app.hits.monitor_theme_rows.push((row_r, i));
+
+        let is_sel = i == active_idx;
+        let bg = if is_sel { ft.surface } else { ft.bg };
+        let desc_budget = inner.width.saturating_sub(26) as usize;
+        let desc: String = theme_item.description.chars().take(desc_budget).collect();
+        let line = Line::from(vec![
+            Span::styled(
+                if is_sel { " > " } else { "   " },
+                Style::default()
+                    .fg(ft.primary)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "d",
+                Style::default()
+                    .fg(resolved.primary)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                "u  ",
+                Style::default()
+                    .fg(resolved.secondary)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<14} ", theme_item.name),
+                Style::default()
+                    .fg(if is_sel { ft.text } else { ft.dim })
+                    .bg(bg)
+                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(
+                desc,
+                Style::default()
+                    .fg(if is_sel { ft.dim } else { ft.muted })
+                    .bg(bg),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row_r);
+    }
+
+    if inner.height >= 2 {
+        let hint_y = inner.y + inner.height - 1;
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " j/k preview · enter apply · esc cancel",
+                Style::default().fg(ft.muted).bg(ft.bg),
+            )),
+            Rect::new(inner.x, hint_y, inner.width, 1),
+        );
+    }
+}
+
+fn draw_hairline(
+    frame: &mut Frame,
+    area: Rect,
+    color: ratatui::style::Color,
+    bg: ratatui::style::Color,
+) {
+    let line = "─".repeat(area.width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(line, Style::default().fg(color).bg(bg))),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TermosConfig;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn render_monitor_to_lines(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).expect("test terminal");
+        term.draw(|frame| {
+            let area = frame.area();
+            draw_monitor_v2(frame, app, area);
+        })
+        .expect("draw monitor");
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn monitor_renders_cleanly_at_100x32_70x22_and_50x16() {
+        let cfg = TermosConfig::default();
+        let mut app = App::new(&cfg, None, true).expect("app");
+        app.telemetry.hostname = "termos-box".to_string();
+        app.telemetry.net.iface = "eth0".to_string();
+        app.telemetry.net.rx_bytes_per_sec = 4_520_000;
+        app.telemetry.net.tx_bytes_per_sec = 1_240_000;
+        app.telemetry.net.rx_history
+            .extend([100_000, 500_000, 2_000_000, 4_520_000]);
+        app.telemetry.net.tx_history
+            .extend([50_000, 200_000, 800_000, 1_240_000]);
+        app.telemetry.processes = vec![crate::sysinfo::ProcEntry {
+            pid: 1234,
+            name: "rust-analyzer".to_string(),
+            state: 'R',
+            mem_mb: 256.4,
+            threads: 12,
+            cpu_pct: 42.5,
+        }];
+
+        // 100x32 Hero
+        app.monitor_flow_layout = FlowLayout::Hero;
+        let lines_100 = render_monitor_to_lines(&mut app, 100, 32);
+        assert!(lines_100[0].contains("flow"));
+        assert!(lines_100[0].contains("[hero]"));
+        assert!(lines_100[0].contains("TermOS Sync"));
+        assert!(lines_100.iter().any(|l| l.contains("┈┈┈┈")));
+        assert!(lines_100.iter().any(|l| l.contains("−60s") && l.contains("now")));
+        assert!(lines_100[31].contains("termos-box"));
+
+        // 70x22 Compact
+        app.monitor_flow_layout = FlowLayout::Compact;
+        let lines_70 = render_monitor_to_lines(&mut app, 70, 22);
+        assert!(lines_70[0].contains("[compact]"));
+        assert!(lines_70.iter().any(|l| l.contains("▌ cpu")));
+        assert!(lines_70.iter().any(|l| l.contains("▌ down")));
+
+        // 50x16 Mini (auto-stepped down)
+        app.monitor_flow_layout = FlowLayout::Hero;
+        let lines_50 = render_monitor_to_lines(&mut app, 50, 16);
+        assert!(lines_50[0].contains("[mini]"));
+        assert!(!lines_50[1].contains("│ D "));
+        assert!(lines_50.iter().any(|l| l.contains("256.4M")));
+
+        // Theme picker overlay
+        app.monitor_theme_picker_open = true;
+        let lines_picker = render_monitor_to_lines(&mut app, 100, 32);
+        assert!(lines_picker.iter().any(|l| l.contains("themes")));
+    }
+}
