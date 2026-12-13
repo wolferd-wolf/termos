@@ -2,27 +2,55 @@ name: Release
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
-    paths-ignore:
-      - "**.md"
-      - "LICENSE"
-      - ".gitignore"
-      - "assets/**"
-      - ".github/workflows/ci.yml"
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout "${GITHUB_SHA}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            BASE=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+            TAG="v${BASE}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --title "TermOS ${TAG}" --generate-notes
+          fi
+
   build:
     name: Build (${{ matrix.triple }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -52,17 +80,6 @@ jobs:
           # Drop the token from .git/config so dependency build scripts cannot read it.
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Resolve release tag
-        id: meta
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            BASE=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-            TAG="v${BASE}-exp.${GITHUB_RUN_NUMBER}"
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-
       - name: Install Rust target
         run: |
           rustup update stable
@@ -71,12 +88,12 @@ jobs:
 
       - name: Build release binary
         env:
-          TERMOS_BUILD_TAG: ${{ steps.meta.outputs.tag }}
+          TERMOS_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
         run: cargo build --locked --release --target ${{ matrix.triple }}
 
       - name: Package archive
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           ARCHIVE="termos-${TAG}-${{ matrix.asset }}.tar.gz"
           tar -czf "${ARCHIVE}" -C "target/${{ matrix.triple }}/release" termos
           if command -v sha256sum >/dev/null 2>&1; then
@@ -89,9 +106,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           ARCHIVE="termos-${TAG}-${{ matrix.asset }}.tar.gz"
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --target "${GITHUB_SHA}" --title "TermOS ${TAG}" --generate-notes || true
-          fi
           gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber
