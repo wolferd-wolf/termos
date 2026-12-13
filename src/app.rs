@@ -1941,10 +1941,11 @@ impl App {
         }
         if self.config.general.wallpaper_power_save
             && (self.is_ssh
+                || crate::sysinfo::is_wsl()
                 || (!self.telemetry.battery_charging
                     && self.telemetry.battery_pct.is_some_and(|b| b <= 40)))
         {
-            return configured.min(10);
+            return configured.min(if crate::sysinfo::is_wsl() { 6 } else { 10 });
         }
         configured
     }
