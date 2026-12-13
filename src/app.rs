@@ -9,6 +9,7 @@ use crate::session::{load_session, resolve_app_by_name, restore_into_app, save_s
 use crate::store::{filtered_store_indices, is_installed, EntryKind, PkgManager, STORE_CATALOG, STORE_CATEGORIES};
 use crate::sysinfo::SysTelemetry;
 use crate::theme::{self, ThemePreset};
+use crate::ui::monitor_flow::{flow_theme_index, FlowLayout, FlowScale, HeroMetric, ProcSort, FLOW_THEMES};
 use crate::ui::wallpaper::{discover_custom_wallpapers, WallpaperKind};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -382,6 +383,15 @@ pub struct HitRegions {
     pub git_diff_area: Option<Rect>,
     pub monitor_tabs: Vec<(Rect, usize)>,
     pub monitor_kill_btns: Vec<(Rect, u32)>,
+    pub monitor_iface_btn: Option<Rect>,
+    pub monitor_metric_pills: Vec<(Rect, HeroMetric)>,
+    pub monitor_scale_btn: Option<Rect>,
+    pub monitor_layout_btn: Option<Rect>,
+    pub monitor_theme_btn: Option<Rect>,
+    pub monitor_sort_btn: Option<Rect>,
+    pub monitor_filter_btn: Option<Rect>,
+    pub monitor_theme_modal: Option<Rect>,
+    pub monitor_theme_rows: Vec<(Rect, usize)>,
     pub notes_sidebar_area: Option<Rect>,
     pub notes_editor_area: Option<Rect>,
     pub notes_sidebar_rows: Vec<(Rect, usize)>,
@@ -461,6 +471,15 @@ pub struct App {
     pub monitor_tab: usize,
     pub monitor_query: String,
     pub monitor_search_active: bool,
+    pub monitor_flow_theme: String,
+    pub monitor_flow_theme_prev: String,
+    pub monitor_theme_picker_open: bool,
+    pub monitor_flow_layout: FlowLayout,
+    pub monitor_hero_metric: HeroMetric,
+    pub monitor_flow_scale: FlowScale,
+    pub monitor_show_grid: bool,
+    pub monitor_use_bits: bool,
+    pub monitor_proc_sort: ProcSort,
     pub notes_files: Vec<NoteFile>,
     pub active_note: usize,
     pub notes_scroll: Option<usize>,
@@ -576,6 +595,15 @@ impl App {
             monitor_tab: 0,
             monitor_query: String::new(),
             monitor_search_active: false,
+            monitor_flow_theme: config.general.monitor_theme.clone(),
+            monitor_flow_theme_prev: config.general.monitor_theme.clone(),
+            monitor_theme_picker_open: false,
+            monitor_flow_layout: FlowLayout::Hero,
+            monitor_hero_metric: HeroMetric::Net,
+            monitor_flow_scale: FlowScale::Auto,
+            monitor_show_grid: true,
+            monitor_use_bits: false,
+            monitor_proc_sort: ProcSort::Memory,
             notes_files,
             active_note: 0,
             notes_scroll: None,
@@ -2911,7 +2939,41 @@ impl App {
         }
     }
 
+    fn save_monitor_theme_to_config(&mut self) {
+        self.config.general.monitor_theme = self.monitor_flow_theme.clone();
+        self.config.sanitize();
+        if !self.config_save_protected
+            && let Ok(p) = config_path()
+        {
+            let _ = save_config(&p, &self.config);
+        }
+    }
+
     fn handle_monitor_key(&mut self, key: KeyEvent) {
+        if self.monitor_theme_picker_open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.monitor_flow_theme = self.monitor_flow_theme_prev.clone();
+                    self.monitor_theme_picker_open = false;
+                }
+                KeyCode::Enter => {
+                    self.monitor_theme_picker_open = false;
+                    self.save_monitor_theme_to_config();
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let cur = flow_theme_index(&self.monitor_flow_theme);
+                    let nxt = if cur == 0 { FLOW_THEMES.len() - 1 } else { cur - 1 };
+                    self.monitor_flow_theme = FLOW_THEMES[nxt].slug.to_string();
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let cur = flow_theme_index(&self.monitor_flow_theme);
+                    let nxt = (cur + 1) % FLOW_THEMES.len();
+                    self.monitor_flow_theme = FLOW_THEMES[nxt].slug.to_string();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.monitor_search_active {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => self.monitor_search_active = false,
@@ -2935,6 +2997,43 @@ impl App {
             return;
         }
         match key.code {
+            KeyCode::Char('t') => {
+                self.monitor_flow_theme_prev = self.monitor_flow_theme.clone();
+                self.monitor_theme_picker_open = true;
+            }
+            KeyCode::Tab => {
+                self.monitor_hero_metric = self.monitor_hero_metric.next();
+            }
+            KeyCode::Char('m') => {
+                self.monitor_flow_layout = self.monitor_flow_layout.next();
+            }
+            KeyCode::Char('S') => {
+                self.monitor_flow_scale = self.monitor_flow_scale.next();
+            }
+            KeyCode::Char('G') => {
+                self.monitor_show_grid = !self.monitor_show_grid;
+            }
+            KeyCode::Char('b') => {
+                self.monitor_use_bits = !self.monitor_use_bits;
+            }
+            KeyCode::Char('i') => {
+                if let Some(iface) = self.telemetry.cycle_net_iface() {
+                    self.push_toast(
+                        "Monitor Interface",
+                        format!("Switched to {iface}"),
+                        Some(self.active_ws),
+                        Some(AppId::BuiltIn(BuiltInApp::Monitor)),
+                    );
+                }
+            }
+            KeyCode::Char('s') => {
+                self.monitor_proc_sort = self.monitor_proc_sort.next();
+                self.proc_selected = 0;
+                self.pending_kill_pid = None;
+            }
+            KeyCode::Char('r') => {
+                self.telemetry.reset_session_peaks();
+            }
             KeyCode::Char('1') => {
                 self.monitor_tab = 0;
                 self.pending_kill_pid = None;
@@ -3058,9 +3157,10 @@ impl App {
         }
     }
 
-    fn filtered_process_pids(&self) -> Vec<u32> {
+    pub fn sorted_filtered_processes(&self) -> Vec<crate::sysinfo::ProcEntry> {
         let q = self.monitor_query.trim().to_ascii_lowercase();
-        self.telemetry
+        let mut list: Vec<_> = self
+            .telemetry
             .processes
             .iter()
             .filter(|p| {
@@ -3068,6 +3168,32 @@ impl App {
                     || p.name.to_ascii_lowercase().contains(&q)
                     || p.pid.to_string().contains(&q)
             })
+            .cloned()
+            .collect();
+        match self.monitor_proc_sort {
+            ProcSort::Memory => list.sort_by(|a, b| {
+                b.mem_mb
+                    .partial_cmp(&a.mem_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            ProcSort::Cpu => list.sort_by(|a, b| {
+                b.cpu_pct
+                    .partial_cmp(&a.cpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b.mem_mb
+                            .partial_cmp(&a.mem_mb)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            }),
+            ProcSort::Pid => list.sort_by_key(|p| p.pid),
+        }
+        list
+    }
+
+    fn filtered_process_pids(&self) -> Vec<u32> {
+        self.sorted_filtered_processes()
+            .into_iter()
             .map(|p| p.pid)
             .collect()
     }
@@ -4110,6 +4236,72 @@ impl App {
                 match id {
                     AppId::BuiltIn(BuiltInApp::Monitor) => match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
+                            if self.monitor_theme_picker_open {
+                                for (r, idx) in self.hits.monitor_theme_rows.clone() {
+                                    if rect_contains(r, col, row) {
+                                        if let Some(theme_item) = FLOW_THEMES.get(idx) {
+                                            self.monitor_flow_theme = theme_item.slug.to_string();
+                                            self.monitor_theme_picker_open = false;
+                                            self.save_monitor_theme_to_config();
+                                        }
+                                        return;
+                                    }
+                                }
+                                if let Some(mr) = self.hits.monitor_theme_modal
+                                    && !rect_contains(mr, col, row)
+                                {
+                                    self.monitor_flow_theme = self.monitor_flow_theme_prev.clone();
+                                    self.monitor_theme_picker_open = false;
+                                }
+                                return;
+                            }
+                            if let Some(ir) = self.hits.monitor_iface_btn
+                                && rect_contains(ir, col, row)
+                            {
+                                self.telemetry.cycle_net_iface();
+                                return;
+                            }
+                            for (r, metric) in self.hits.monitor_metric_pills.clone() {
+                                if rect_contains(r, col, row) {
+                                    self.monitor_hero_metric = metric;
+                                    return;
+                                }
+                            }
+                            if let Some(sr) = self.hits.monitor_scale_btn
+                                && rect_contains(sr, col, row)
+                            {
+                                self.monitor_flow_scale = self.monitor_flow_scale.next();
+                                return;
+                            }
+                            if let Some(lr) = self.hits.monitor_layout_btn
+                                && rect_contains(lr, col, row)
+                            {
+                                self.monitor_flow_layout = self.monitor_flow_layout.next();
+                                return;
+                            }
+                            if let Some(tr) = self.hits.monitor_theme_btn
+                                && rect_contains(tr, col, row)
+                            {
+                                self.monitor_flow_theme_prev = self.monitor_flow_theme.clone();
+                                self.monitor_theme_picker_open = true;
+                                return;
+                            }
+                            if let Some(sr) = self.hits.monitor_sort_btn
+                                && rect_contains(sr, col, row)
+                            {
+                                self.monitor_proc_sort = self.monitor_proc_sort.next();
+                                self.proc_selected = 0;
+                                self.pending_kill_pid = None;
+                                return;
+                            }
+                            if let Some(fr) = self.hits.monitor_filter_btn
+                                && rect_contains(fr, col, row)
+                            {
+                                self.monitor_tab = 0;
+                                self.monitor_search_active = true;
+                                self.pending_kill_pid = None;
+                                return;
+                            }
                             for (r, tab_idx) in self.hits.monitor_tabs.clone() {
                                 if rect_contains(r, col, row) {
                                     self.monitor_tab = tab_idx;
