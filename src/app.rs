@@ -22,6 +22,26 @@ use std::path::PathBuf;
 
 pub const WORKSPACE_COUNT: usize = 4;
 
+#[cfg(test)]
+mod paste_tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputModal {
+    QuickTray,
+    Palette,
+    AddApp,
+    Project,
+    Help,
+    Clipboard,
+    Launcher,
+}
+
+fn append_paste_to_field(field: &mut String, text: &str, max_chars: usize) {
+    let remaining = max_chars.saturating_sub(field.chars().count());
+    let clean = crate::notifications::sanitize_ipc_text(text);
+    field.extend(clean.chars().take(remaining));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltInApp {
     Files,
@@ -1402,15 +1422,48 @@ impl App {
         }
     }
 
+    pub(crate) fn active_modal(&self) -> Option<InputModal> {
+        // Reverse of the overlay drawing order in ui::draw: only the topmost
+        // visible modal owns input, even when shortcuts leave multiple open.
+        [
+            (self.quick_tray_open, InputModal::QuickTray),
+            (self.palette_open, InputModal::Palette),
+            (self.add_app_open, InputModal::AddApp),
+            (self.project_open, InputModal::Project),
+            (self.help_open, InputModal::Help),
+            (self.clipboard_open, InputModal::Clipboard),
+            (self.launcher_open, InputModal::Launcher),
+        ]
+        .into_iter()
+        .find_map(|(open, modal)| open.then_some(modal))
+    }
+
     pub fn handle_paste(&mut self, text: String) {
-        if self.clipboard_open {
-            return;
-        }
-        if self.launcher_open {
-            let clean = crate::notifications::sanitize_ipc_text(&text);
-            let rem = 128usize.saturating_sub(self.launcher_query.chars().count());
-            self.launcher_query.extend(clean.chars().take(rem));
-            self.launcher_selected = 0;
+        if let Some(modal) = self.active_modal() {
+            match modal {
+                InputModal::Palette => {
+                    append_paste_to_field(&mut self.palette_query, &text, 96);
+                    self.palette_selected = 0;
+                }
+                InputModal::AddApp => {
+                    if self.add_app_field == 0 {
+                        append_paste_to_field(&mut self.add_app_name, &text, 32);
+                    } else if self.add_app_field == 1 {
+                        append_paste_to_field(&mut self.add_app_cmd, &text, 96);
+                    }
+                }
+                InputModal::Project => {
+                    append_paste_to_field(&mut self.project_query, &text, 128);
+                    self.project_selected = 0;
+                }
+                InputModal::Launcher => {
+                    append_paste_to_field(&mut self.launcher_query, &text, 128);
+                    self.launcher_selected = 0;
+                }
+                InputModal::QuickTray | InputModal::Help | InputModal::Clipboard => {}
+            }
+            // A modal without a text field still consumes paste. Never fall
+            // through to the focused app behind it.
             return;
         }
         let Some(focused) = self.current_ws().focused else {
@@ -1420,11 +1473,16 @@ impl App {
             AppId::BuiltIn(BuiltInApp::Notes) => {
                 self.append_notes_text(&text);
             }
+            AppId::BuiltIn(BuiltInApp::Terminal) if self.term_search_open => {
+                append_paste_to_field(&mut self.term_search_query, &text, 128);
+                self.update_terminal_search_matches();
+            }
             AppId::BuiltIn(BuiltInApp::Terminal) => {
                 if let Some(pty) = self.active_term_pty_mut() {
                     pty.paste_text(&text);
                 }
             }
+            AppId::BuiltIn(BuiltInApp::Code) if self.code_picker_open => {}
             AppId::BuiltIn(BuiltInApp::Store) if self.store_console_focused => {
                 if let Some(ref mut pty) = self.store_console_pty {
                     pty.paste_text(&text);
@@ -2325,25 +2383,7 @@ impl App {
             return;
         };
         self.clipboard_open = false;
-        let Some(focused) = self.current_ws().focused else {
-            return;
-        };
-        match focused {
-            AppId::BuiltIn(BuiltInApp::Notes) => {
-                self.append_notes_text(&text);
-            }
-            AppId::BuiltIn(BuiltInApp::Terminal) => {
-                if let Some(pty) = self.active_term_pty_mut() {
-                    pty.paste_text(&text);
-                }
-            }
-            AppId::BuiltIn(BuiltInApp::Monitor | BuiltInApp::Store | BuiltInApp::Settings) => {}
-            pty_id => {
-                if let Some(pty) = self.ptys.get_mut(&pty_id) {
-                    pty.paste_text(&text);
-                }
-            }
-        }
+        self.handle_paste(text);
     }
 
 
@@ -2500,13 +2540,14 @@ impl App {
             }
         }
 
-        if self.quick_tray_open {
+        let modal = self.active_modal();
+        if modal == Some(InputModal::QuickTray) {
             if key.code == KeyCode::Esc {
                 self.quick_tray_open = false;
             }
             return;
         }
-        if self.palette_open {
+        if modal == Some(InputModal::Palette) {
             let items = self.filtered_palette_commands();
             match key.code {
                 KeyCode::Esc => {
@@ -2540,13 +2581,13 @@ impl App {
             }
             return;
         }
-        if self.help_open {
+        if modal == Some(InputModal::Help) {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 self.help_open = false;
             }
             return;
         }
-        if self.add_app_open {
+        if modal == Some(InputModal::AddApp) {
             match key.code {
                 KeyCode::Esc => {
                     self.add_app_open = false;
@@ -2579,7 +2620,7 @@ impl App {
             }
             return;
         }
-        if self.project_open {
+        if modal == Some(InputModal::Project) {
             let filtered = self.filtered_projects();
             match key.code {
                 KeyCode::Esc => {
@@ -2620,7 +2661,7 @@ impl App {
             }
             return;
         }
-        if self.clipboard_open {
+        if modal == Some(InputModal::Clipboard) {
             match key.code {
                 KeyCode::Esc => self.clipboard_open = false,
                 KeyCode::Up => {
@@ -2636,7 +2677,7 @@ impl App {
             return;
         }
 
-        if self.launcher_open {
+        if modal == Some(InputModal::Launcher) {
             self.handle_launcher_key(key);
             return;
         }
@@ -3916,7 +3957,8 @@ impl App {
             _ => {}
         }
 
-        if self.quick_tray_open {
+        let modal = self.active_modal();
+        if modal == Some(InputModal::QuickTray) {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 if let Some(delta) = hit_find(&self.hits.quick_tray_vol_btns, col, row) {
                     crate::sysinfo::adjust_audio_volume(delta);
@@ -3960,7 +4002,7 @@ impl App {
             }
             return;
         }
-        if self.palette_open {
+        if modal == Some(InputModal::Palette) {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     for (r, cmd_idx) in self.hits.palette_rows.clone() {
@@ -3987,13 +4029,13 @@ impl App {
             }
             return;
         }
-        if self.help_open {
+        if modal == Some(InputModal::Help) {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 self.help_open = false;
             }
             return;
         }
-        if self.add_app_open {
+        if modal == Some(InputModal::AddApp) {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                 && self.hits.add_app_modal.is_some_and(|m| !rect_contains(m, col, row))
             {
@@ -4001,7 +4043,7 @@ impl App {
             }
             return;
         }
-        if self.project_open {
+        if modal == Some(InputModal::Project) {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 for (r, orig_idx) in self.hits.project_rows.clone() {
                     if rect_contains(r, col, row) {
@@ -4017,7 +4059,7 @@ impl App {
             }
             return;
         }
-        if self.clipboard_open {
+        if modal == Some(InputModal::Clipboard) {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let rows = self.hits.clipboard_rows.clone();
@@ -4047,7 +4089,7 @@ impl App {
             return;
         }
 
-        if self.launcher_open {
+        if modal == Some(InputModal::Launcher) {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let pins = self.hits.launcher_pin_btns.clone();
