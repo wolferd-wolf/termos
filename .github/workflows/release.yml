@@ -105,6 +105,7 @@ jobs:
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           ARCHIVE="termos-${TAG}-${{ matrix.asset }}.tar.gz"
