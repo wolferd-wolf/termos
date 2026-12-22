@@ -4893,21 +4893,12 @@ fn ensure_yazi_bridge(req_path: &std::path::Path) -> PathBuf {
     let yazi_dir = cfg_root.join("yazi");
     let _ = crate::config::ensure_private_dir(&cfg_root, &yazi_dir);
     let opener_sh = opener.to_string_lossy().replace('\'', "'\\''");
-    let run_cmd = format!("'{opener_sh}' \"$@\"");
-    let run_toml = toml::Value::String(run_cmd).to_string();
-    let yazi_toml = format!(
-        "[opener]\nedit = [\n    {{ run = {run_toml}, orphan = true, desc = \"Open in termos Code (Helix)\" }},\n]\n\n[open]\nrules = [\n    {{ mime = \"text/*\", use = \"edit\" }},\n    {{ url = \"*.rs\", use = \"edit\" }},\n    {{ url = \"*.toml\", use = \"edit\" }},\n    {{ url = \"*.md\", use = \"edit\" }},\n    {{ url = \"*.json\", use = \"edit\" }},\n    {{ url = \"*.py\", use = \"edit\" }},\n    {{ url = \"*\", use = \"edit\" }},\n]\n"
-    );
+    let (yazi_toml, keymap_toml) = yazi_bridge_configs(&opener_sh);
     let _ = crate::config::atomic_write_private(
         &yazi_dir.join("yazi.toml"),
         yazi_toml.as_bytes(),
         0o600,
         true,
-    );
-    let term_cmd = format!("'{opener_sh}' \"dir:$0\"");
-    let term_toml = toml::Value::String(format!("shell {term_cmd} --orphan")).to_string();
-    let keymap_toml = format!(
-        "[mgr]\nprepend_keymap = [\n    {{ on = [ \"t\" ], run = {term_toml}, desc = \"Open folder in TermOS Terminal\" }},\n]\n"
     );
     let _ = crate::config::atomic_write_private(
         &yazi_dir.join("keymap.toml"),
@@ -4916,6 +4907,22 @@ fn ensure_yazi_bridge(req_path: &std::path::Path) -> PathBuf {
         true,
     );
     yazi_dir
+}
+
+fn yazi_bridge_configs(opener_sh: &str) -> (String, String) {
+    // Yazi >= 25.12.29 formats shell/openers with %h/%s (not $0/$@), and the
+    // `shell` action takes the entire command as a single template string.
+    let run_cmd = format!("'{opener_sh}' %s");
+    let run_toml = toml::Value::String(run_cmd).to_string();
+    let yazi_toml = format!(
+        "[opener]\nedit = [\n    {{ run = {run_toml}, orphan = true, desc = \"Open in termos Code (Helix)\" }},\n]\n\n[open]\nrules = [\n    {{ mime = \"text/*\", use = \"edit\" }},\n    {{ url = \"*.rs\", use = \"edit\" }},\n    {{ url = \"*.toml\", use = \"edit\" }},\n    {{ url = \"*.md\", use = \"edit\" }},\n    {{ url = \"*.json\", use = \"edit\" }},\n    {{ url = \"*.py\", use = \"edit\" }},\n    {{ url = \"*\", use = \"edit\" }},\n]\n"
+    );
+    let term_template = format!("\"'{opener_sh}' dir:%h\"");
+    let term_toml = toml::Value::String(format!("shell {term_template} --orphan")).to_string();
+    let keymap_toml = format!(
+        "[mgr]\nprepend_keymap = [\n    {{ on = [ \"t\" ], run = {term_toml}, desc = \"Open folder in TermOS Terminal\" }},\n]\n"
+    );
+    (yazi_toml, keymap_toml)
 }
 
 fn is_project_dir(p: &std::path::Path) -> bool {
@@ -5249,6 +5256,37 @@ mod tests {
         let r0 = ws.windows[0].rect.expect("rect 0");
         let r1 = ws.windows[1].rect.expect("rect 1");
         assert!(r0.x != r1.x);
+    }
+
+    #[test]
+    fn yazi_bridge_uses_current_format_placeholders() {
+        let (yazi_toml, keymap_toml) = yazi_bridge_configs("/tmp/termos-open");
+        let yazi: toml::Value = toml::from_str(&yazi_toml).expect("yazi.toml parses");
+        let opener_run = yazi
+            .get("opener")
+            .and_then(|v| v.get("edit"))
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .and_then(|v| v.get("run"))
+            .and_then(|v| v.as_str())
+            .expect("opener run");
+        assert!(opener_run.contains("%s"));
+        assert!(!opener_run.contains("$@"));
+        assert!(!opener_run.contains("$0"));
+
+        let keymap: toml::Value = toml::from_str(&keymap_toml).expect("keymap.toml parses");
+        let key_run = keymap
+            .get("mgr")
+            .and_then(|v| v.get("prepend_keymap"))
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .and_then(|v| v.get("run"))
+            .and_then(|v| v.as_str())
+            .expect("key run");
+        assert!(key_run.starts_with("shell \""));
+        assert!(key_run.ends_with("\" --orphan"));
+        assert!(key_run.contains("dir:%h"));
+        assert!(!key_run.contains("$0"));
     }
 }
 
