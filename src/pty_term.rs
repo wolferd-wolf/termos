@@ -340,6 +340,35 @@ impl PtyTerminal {
             .unwrap_or(false)
     }
 
+    pub fn current_dir(&self) -> Option<std::path::PathBuf> {
+        if self.reaped {
+            return None;
+        }
+        let pid = self.child.as_ref()?.process_id()?;
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("lsof")
+                .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
+                .find_map(|line| line.strip_prefix('n').map(std::path::PathBuf::from))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
     pub fn has_exited(&mut self) -> bool {
         if self.reaped {
             return true;

@@ -2059,10 +2059,50 @@ impl App {
 
     pub fn open_project_switcher(&mut self) {
         let mut dirs_found: Vec<PathBuf> = Vec::new();
+        let mut term_dirs: Vec<PathBuf> = Vec::new();
+        let mut push_term_dir = |pty: &PtyTerminal| {
+            if let Some(dir) = pty.current_dir()
+                && dir.is_dir()
+                && !term_dirs.contains(&dir)
+            {
+                term_dirs.push(dir);
+            }
+        };
+        if let Some(tab) = self.term_tabs.get(self.active_term_tab) {
+            if tab.focus_split {
+                if let Some(sp) = tab.split.as_ref() {
+                    push_term_dir(sp);
+                }
+            }
+            push_term_dir(&tab.primary);
+            if !tab.focus_split {
+                if let Some(sp) = tab.split.as_ref() {
+                    push_term_dir(sp);
+                }
+            }
+        }
+        for (idx, tab) in self.term_tabs.iter().enumerate() {
+            if idx == self.active_term_tab {
+                continue;
+            }
+            push_term_dir(&tab.primary);
+            if let Some(sp) = tab.split.as_ref() {
+                push_term_dir(sp);
+            }
+        }
+        for dir in term_dirs {
+            if !dirs_found.contains(&dir) {
+                dirs_found.push(dir);
+            }
+        }
         if let Ok(cwd) = env::current_dir() {
-            dirs_found.push(cwd.clone());
+            if !dirs_found.contains(&cwd) {
+                dirs_found.push(cwd.clone());
+            }
             if let Some(parent) = cwd.parent() {
-                dirs_found.push(parent.to_path_buf());
+                if !dirs_found.contains(&parent.to_path_buf()) {
+                    dirs_found.push(parent.to_path_buf());
+                }
                 if let Ok(rd) = fs::read_dir(parent) {
                     for e in rd.flatten().take(48) {
                         let p = e.path();
