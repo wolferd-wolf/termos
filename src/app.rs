@@ -5361,17 +5361,36 @@ mod wallpaper_motion_tests {
 }
 
 fn copy_to_system_clipboard(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = write_clipboard_selection(text, &[("pbcopy", &[])]);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Some terminals (e.g. Ghostty) bind Shift+Insert to the PRIMARY
+        // selection rather than CLIPBOARD, so mirror explicit copies into both.
+        let _ = write_clipboard_selection(
+            text,
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ],
+        );
+        let _ = write_clipboard_selection(
+            text,
+            &[
+                ("wl-copy", &["--primary"]),
+                ("xclip", &["-selection", "primary"]),
+                ("xsel", &["--primary", "--input"]),
+            ],
+        );
+    }
+}
+
+fn write_clipboard_selection(text: &str, candidates: &[(&str, &[&str])]) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
-
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(not(target_os = "macos"))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
 
     for (cmd, args) in candidates {
         if let Ok(mut child) = Command::new(cmd)
@@ -5385,10 +5404,11 @@ fn copy_to_system_clipboard(text: &str) {
                 let _ = stdin.write_all(text.as_bytes());
             }
             if child.wait().is_ok_and(|st| st.success()) {
-                return;
+                return true;
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
